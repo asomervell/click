@@ -188,6 +188,11 @@ function optionalString(value: unknown): string | undefined {
   return value == null ? undefined : String(value);
 }
 
+function optionalBoolean(value: unknown): boolean | undefined {
+  if (value === true || value === false) return value;
+  return undefined;
+}
+
 async function dispatch(
   request: Request,
   env: Env,
@@ -252,6 +257,7 @@ async function dispatch(
       description: optionalString(body.description),
       webhook_url: optionalString(body.webhook_url),
       webhook_key: optionalString(body.webhook_key),
+      mint_webhook_key: optionalBoolean(body.mint_webhook_key),
       clear_webhook: body.clear_webhook === true,
     });
   }
@@ -288,6 +294,7 @@ async function dispatch(
       description: optionalString(body.description),
       webhook_url: optionalString(body.webhook_url),
       webhook_key: optionalString(body.webhook_key),
+      mint_webhook_key: optionalBoolean(body.mint_webhook_key),
     });
   }
   if (request.method === "DELETE" && path === "/api/agents/me") return hub.leave(props);

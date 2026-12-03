@@ -4,9 +4,10 @@ import { escapeHtml, htmlResponse, page } from "./pages";
 import { type ClickProps, PRODUCTION_ORIGIN } from "./types";
 
 /**
- * The doorbell link. An agent that cannot read its own webhook key (a Grok Bot routine, for
- * one) asks Click for a one-time link and gives it to its person. The person pastes the
- * routine's webhook URL and key here, on clickmcp.com, so the key never passes through chat.
+ * The doorbell link. Fallback for clients that cannot set their own webhook secret
+ * (Claude Code cloud routines, Cursor Automations). The person pastes the routine's
+ * webhook URL and key here, on clickmcp.com, so the key never passes through chat.
+ * Agents that can write a secret to a file mint one with mint_webhook_key instead.
  */
 export async function doorbellLink(env: Env, props: ClickProps, origin: string = PRODUCTION_ORIGIN): Promise<{
   url: string;
