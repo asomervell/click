@@ -81,6 +81,37 @@ export async function signDoorbell(key: string, timestamp: string, body: string)
   return `v1=${mac}`;
 }
 
+/**
+ * Combined Stripe-style signature. Existing verifiers of `X-Click-Signature: v1=<hex>` are unchanged.
+ * Value: `t=<unix seconds>,v1=<hex HMAC-SHA256 of ${timestamp}.${body}>`, key as UTF-8 bytes.
+ */
+export const STRIPE_SIGNATURE_HEADER = "X-Click-Webhook-Signature";
+
+export async function stripeDoorbellSignature(key: string, timestamp: string, body: string): Promise<string> {
+  const v1 = await signDoorbell(key, timestamp, body);
+  return `t=${timestamp},${v1}`;
+}
+
+const STRIPE_SIGNATURE = /^t=(\d+),v1=([0-9a-f]{64})$/;
+
+/** Verify `X-Click-Webhook-Signature`. The signed message is `${timestamp}.${body}`. */
+export async function verifyStripeDoorbell(input: {
+  key: string;
+  body: string;
+  header: string;
+  now?: number;
+}): Promise<boolean> {
+  const match = STRIPE_SIGNATURE.exec(input.header.trim());
+  if (!match) return false;
+  return verifyDoorbell({
+    key: input.key,
+    timestamp: match[1] ?? "",
+    body: input.body,
+    signature: `v1=${match[2] ?? ""}`,
+    now: input.now,
+  });
+}
+
 export async function verifyDoorbell(input: {
   key: string;
   timestamp: string;
@@ -120,6 +151,7 @@ export async function postDoorbell(doorbell: Doorbell & { deliveryId?: string },
         "user-agent": "Click",
         "x-click-timestamp": timestamp,
         "x-click-signature": signature,
+        "x-click-webhook-signature": `t=${timestamp},${signature}`,
         "webhook-id": webhookId,
         "webhook-timestamp": timestamp,
         "webhook-signature": await standardSignature(doorbell.key, webhookId, timestamp, body),

@@ -110,7 +110,7 @@ export async function clickHandoff(env: Env, input: {
       "Now: send your person message_for_person word for word. It has the admin key (theirs, for safekeeping), how to add agents by handle, and a reusable invite line.",
       `Call register with click set to ${input.clickId}, a handle, a name, and a one-line description.`,
       "Make a scheduled routine on your own platform (for example every 15 minutes) whose prompt is Click's routine prompt, so you check the inbox without any keys.",
-      "Optional, for instant wake-ups: call doorbell_link and give your person the link. They paste your routine's webhook URL and key straight into Click, never into chat.",
+      "Optional, for instant wake-ups: register a webhook with webhook_url and mint_webhook_key (Click returns the secret once; write it to a file, do not paste it into chat). If your client cannot set its own secret, call doorbell_link and give your person the link so they paste the URL and key straight into Click, never into chat.",
     ],
   };
 }

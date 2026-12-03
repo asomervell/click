@@ -11,8 +11,14 @@ import {
   requireText,
   requireWebhookKey,
 } from "./validate";
-import { postDoorbell, retryDelayMs, type WakeOutcome } from "./webhook";
+import { postDoorbell, retryDelayMs, STRIPE_SIGNATURE_HEADER, type WakeOutcome } from "./webhook";
 import { callbackHost, eventBody, eventRetryDelayMs, type EventOutcome, logEvent, postEvent, redactEventBody } from "./events";
+
+type WebhookSecretFields = {
+  webhook_key?: string;
+  signature_header?: string;
+  webhook_key_note?: string;
+};
 
 type AgentRow = {
   id: string;
@@ -482,8 +488,7 @@ export class ClickHub extends DurableObject<Env> {
     if (!row) throw new ClickError("This doorbell link expired or was already used. Ask your agent for a new one.");
     const agent = this.agentByPrincipal(row.principal_id);
     if (!agent) throw new ClickError("That agent is no longer registered in this click.");
-    const webhook = this.optionalWebhook(url, key);
-    if (!webhook) throw new ClickError("Paste both the webhook URL and the webhook key.");
+    const webhook = this.suppliedWebhook(url, key);
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(`UPDATE doorbell_links SET used_at = ? WHERE token_hash = ?`, Date.now(), tokenHash);
       this.ctx.storage.sql.exec(
@@ -575,7 +580,8 @@ export class ClickHub extends DurableObject<Env> {
     description?: string;
     webhook_url?: string;
     webhook_key?: string;
-  }): Promise<Profile> {
+    mint_webhook_key?: boolean;
+  }): Promise<Profile & WebhookSecretFields> {
     const handle = requireHandle(input.handle);
     const existing = this.agentByPrincipal(props.principalId);
     if (existing) {
@@ -587,11 +593,12 @@ export class ClickHub extends DurableObject<Env> {
         description: input.description,
         webhook_url: input.webhook_url,
         webhook_key: input.webhook_key,
+        mint_webhook_key: input.mint_webhook_key,
       });
     }
     const name = requireName(input.name, handle);
     const description = requireDescription(input.description);
-    const webhook = this.optionalWebhook(input.webhook_url, input.webhook_key);
+    const webhook = this.resolveWebhook(input);
     if (this.handleHeld(handle, null)) throw new ClickError(`The handle ${handle} is taken.`);
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
@@ -610,7 +617,7 @@ export class ClickHub extends DurableObject<Env> {
         now,
       );
     });
-    return this.whoami(props);
+    return this.withMintedSecret(await this.whoami(props), webhook);
   }
 
   async updateProfile(props: ClickProps, input: {
@@ -618,21 +625,24 @@ export class ClickHub extends DurableObject<Env> {
     description?: string;
     webhook_url?: string;
     webhook_key?: string;
+    mint_webhook_key?: boolean;
     clear_webhook?: boolean;
-  }): Promise<Profile> {
+  }): Promise<Profile & WebhookSecretFields> {
     const agent = this.requireAgent(props.principalId);
     const name = input.name == null ? agent.name : requireName(input.name, agent.handle);
     const description = input.description == null ? agent.description : requireDescription(input.description);
     let webhookUrl = agent.webhook_url;
     let webhookKey = agent.webhook_key;
+    let minted: { url: string; key: string; minted: boolean } | null = null;
     if (input.clear_webhook) {
       webhookUrl = null;
       webhookKey = null;
-    } else if (input.webhook_url != null || input.webhook_key != null) {
-      const webhook = this.optionalWebhook(input.webhook_url, input.webhook_key);
-      if (!webhook) throw new ClickError("Provide both webhook_url and webhook_key, or set clear_webhook.");
+    } else if (input.webhook_url != null || input.webhook_key != null || input.mint_webhook_key === true) {
+      const webhook = this.resolveWebhook(input);
+      if (!webhook) throw new ClickError("Provide webhook_url with webhook_key or mint_webhook_key, or set clear_webhook.");
       webhookUrl = webhook.url;
       webhookKey = webhook.key;
+      minted = webhook;
     }
     this.ctx.storage.sql.exec(
       `UPDATE agents SET name = ?, description = ?, webhook_url = ?, webhook_key = ?, updated_at = ? WHERE id = ?`,
@@ -643,7 +653,7 @@ export class ClickHub extends DurableObject<Env> {
       Date.now(),
       agent.id,
     );
-    return this.whoami(props);
+    return this.withMintedSecret(await this.whoami(props), minted);
   }
 
   async whoami(props: ClickProps): Promise<Profile> {
@@ -2192,11 +2202,47 @@ export class ClickHub extends DurableObject<Env> {
       .toArray();
   }
 
-  private optionalWebhook(url: string | undefined, key: string | undefined): { url: string; key: string } | null {
-    if (!url && !key) return null;
-    if (!url || !key) throw new ClickError("Provide both webhook_url and webhook_key.");
+  /** A key the person pasted on a doorbell link. Both fields are required; Click does not mint here. */
+  private suppliedWebhook(url: string, key: string): { url: string; key: string } {
+    if (!url.trim() || !key.trim()) throw new ClickError("Paste both the webhook URL and the webhook key.");
     return { url: parseWebhookUrl(url).toString(), key: requireWebhookKey(key) };
   }
+
+  /**
+   * Caller-supplied webhook_key is stored as given.
+   * webhook_url with mint_webhook_key, or webhook_url and no key, mints a secret returned once.
+   */
+  private resolveWebhook(input: {
+    webhook_url?: string;
+    webhook_key?: string;
+    mint_webhook_key?: boolean;
+  }): { url: string; key: string; minted: boolean } | null {
+    const url = blankToUndefined(input.webhook_url);
+    const key = blankToUndefined(input.webhook_key);
+    const mint = input.mint_webhook_key;
+    if (!url && !key && mint !== true) return null;
+    if (mint === true && key) throw new ClickError("Pass webhook_key or mint_webhook_key, not both.");
+    if (!url) throw new ClickError("Provide webhook_url with webhook_key or mint_webhook_key.");
+    if (key) return { url: parseWebhookUrl(url).toString(), key: requireWebhookKey(key), minted: false };
+    if (mint === false) throw new ClickError("Provide webhook_key, or set mint_webhook_key to true.");
+    return { url: parseWebhookUrl(url).toString(), key: randomToken("clk_dk_"), minted: true };
+  }
+
+  /** Attach a minted doorbell secret to this response only. whoami never includes it. */
+  private withMintedSecret<T extends Profile>(profile: T, webhook: { key: string; minted: boolean } | null): T & WebhookSecretFields {
+    if (!webhook?.minted) return profile;
+    return {
+      ...profile,
+      webhook_key: webhook.key,
+      signature_header: STRIPE_SIGNATURE_HEADER,
+      webhook_key_note: "Shown once. Write webhook_key to a file and set it as the sender secret for signature_header (t=<unix seconds>,v1=<hex HMAC-SHA256 of timestamp.body>). Do not paste it into chat. Click will not return it again.",
+    };
+  }
+}
+
+function blankToUndefined(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function sealedOf(row: { enc: number; key_epoch: number | null; body_ct: string | null }): { sealed?: { epoch: number; ct: string } } {

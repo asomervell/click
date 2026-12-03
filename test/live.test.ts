@@ -1,6 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { doorbellBody, postDoorbell, standardSignature, verifyStandardSignature } from "../src/webhook";
+import { doorbellBody, postDoorbell, standardSignature, verifyDoorbell, verifyStandardSignature, verifyStripeDoorbell } from "../src/webhook";
 import { callTool, createClick, handle, initialize, lastCode, LOCAL, startCreate, testEmail, verifyCreate } from "./helpers";
 
 const originalFetch = globalThis.fetch;
@@ -45,9 +45,12 @@ describe("doorbell headers", () => {
     const outcome = await postDoorbell({ handle: "ada", pending: 2, url: "https://hooks.test/ring", key: "plain-key", deliveryId: "d1", clickName: "Team" }, fake);
     expect(outcome).toEqual({ ok: true });
     expect(headers.get("authorization")).toBe("Bearer plain-key");
-    expect(headers.get("x-click-signature")).toMatch(/^v1=/);
+    expect(headers.get("x-click-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(headers.get("x-click-webhook-signature")).toBe(`t=${headers.get("x-click-timestamp")},${headers.get("x-click-signature")}`);
     expect(headers.get("webhook-id")).toBe("msg_d1");
     expect(headers.get("webhook-signature")).toMatch(/^v1,/);
+    expect(await verifyDoorbell({ key: "plain-key", timestamp: headers.get("x-click-timestamp") ?? "", body, signature: headers.get("x-click-signature") ?? "" })).toBe(true);
+    expect(await verifyStripeDoorbell({ key: "plain-key", body, header: headers.get("x-click-webhook-signature") ?? "" })).toBe(true);
     expect(headers.get("anthropic-version")).toBeNull();
     expect(await verifyStandardSignature({ secret: "plain-key", id: "msg_d1", timestamp: headers.get("webhook-timestamp") ?? "", body, signature: headers.get("webhook-signature") ?? "" })).toBe(true);
     expect(JSON.parse(body).text).toMatch(/ada has 2 unread messages in Team/);

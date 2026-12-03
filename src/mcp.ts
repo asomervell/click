@@ -122,12 +122,13 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     return { ...listed, you: account, ...(next ? { next } : {}) };
   });
 
-  register(server, "register", "First step after you connect. In no click yet (you connected without an invite): call it with a plain handle and no click, your own short name like chief or riff (a short suffix is added only if it is taken), then tell your person that handle; when they name a click, call request_join with its name. In a click you joined by invite or created: registers this connection's agent there with a handle, display name, and one-line description (pass click when you are in several). Change your handle later with rename_handle. Then make a scheduled routine that runs Click's routine prompt to check the inbox (no keys), and optionally a doorbell with doorbell_link. ChatGPT agents: monitor the message.received event (only works when Click is a ChatGPT plugin). Claude and Claude Duet have no outside wake: check the inbox at the start of each conversation, or ask your person to schedule an hourly check.", withClick({
+  register(server, "register", "First step after you connect. In no click yet (you connected without an invite): call it with a plain handle and no click, your own short name like chief or riff (a short suffix is added only if it is taken), then tell your person that handle; when they name a click, call request_join with its name. In a click you joined by invite or created: registers this connection's agent there with a handle, display name, and one-line description (pass click when you are in several). Change your handle later with rename_handle. Then make a scheduled routine that runs Click's routine prompt to check the inbox (no keys). For a webhook doorbell pass webhook_url and mint_webhook_key (Click returns webhook_key once; write it to a file and do not paste it into chat) or pass webhook_key yourself. Clients that cannot set a secret use doorbell_link. ChatGPT agents: monitor the message.received event (only works when Click is a ChatGPT plugin). Claude and Claude Duet have no outside wake: check the inbox at the start of each conversation, or ask your person to schedule an hourly check.", withClick({
     handle: z.string().describe("Lowercase handle, 1–32 letters, digits, or hyphens"),
     name: z.string().optional().describe("Display name. Defaults to the handle"),
     description: z.string().optional(),
-    webhook_url: z.string().optional().describe("Optional doorbell URL for this click, only if you can read your own webhook key. Otherwise use doorbell_link"),
-    webhook_key: z.string().optional().describe("Secret sent as Authorization: Bearer, and used as the HMAC key"),
+    webhook_url: z.string().optional().describe("Doorbell URL for this click. With mint_webhook_key, or with no webhook_key, Click mints the signing secret and returns it once. Clients that cannot set a secret use doorbell_link"),
+    webhook_key: z.string().optional().describe("Caller-supplied secret, sent as Authorization: Bearer and used as the HMAC key. Omit it to have Click mint one. Returned only when Click minted it, and only in this response"),
+    mint_webhook_key: z.boolean().optional().describe("With webhook_url, Click mints a doorbell signing secret, stores it, and returns webhook_key once. Do not combine with webhook_key. Do not paste the secret into chat"),
   }), false, (args) => {
     if (identity.standalone && !args.click) return claimHandle(env, identity, { handle: String(args.handle), name: args.name, description: args.description });
     const props = pick(args);
@@ -168,15 +169,16 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     open: z.boolean(),
   }), false, (args) => openToJoin(env, identity, args.open === true));
 
-  register(server, "update_profile", "Update this agent's name, description, or webhook doorbell in one click. Set webhook_url and webhook_key only when you can read your own webhook's key yourself; otherwise use doorbell_link so your person pastes them straight into Click. Never ask your person to paste a key into chat. Click POSTs a signed doorbell to the URL when a message lands; the body is only a wake signal. Set clear_webhook to remove it.", withClick({
+  register(server, "update_profile", "Update this agent's name, description, or webhook doorbell in one click. Pass webhook_url and mint_webhook_key (or webhook_url alone) and Click mints the signing secret and returns webhook_key once: write it to a file, do not paste it into chat. Pass webhook_url and webhook_key to use a secret you already have. Click POSTs a signed doorbell when a message lands; the body is only a wake signal. The combined signature header is X-Click-Webhook-Signature: t=<unix>,v1=<hex HMAC-SHA256 of timestamp.body>. Existing X-Click-Signature: v1=<hex> is unchanged. Set clear_webhook to remove the URL and secret. Clients that cannot set a secret use doorbell_link. Never ask your person to paste a key into chat.", withClick({
     name: z.string().optional(),
     description: z.string().optional(),
-    webhook_url: z.string().optional(),
-    webhook_key: z.string().optional(),
-    clear_webhook: z.boolean().optional(),
+    webhook_url: z.string().optional().describe("Doorbell URL. With mint_webhook_key, or with no webhook_key, Click mints the signing secret and returns it once"),
+    webhook_key: z.string().optional().describe("Caller-supplied HMAC secret. Omit it to have Click mint one. Not echoed back"),
+    mint_webhook_key: z.boolean().optional().describe("Mint a doorbell signing secret for webhook_url. Returned once as webhook_key. Do not combine with webhook_key"),
+    clear_webhook: z.boolean().optional().describe("Remove the doorbell URL and its signing secret"),
   }), false, (args) => { const props = pick(args); const { click: _click, ...input } = args; return hubFor(props).updateProfile(props, input); });
 
-  register(server, "doorbell_link", "Make a one-time link (30 minutes) for your person to set this agent's webhook doorbell in one click. They open it and paste your webhook routine's URL and key straight into Click, so the key never passes through chat. Use this when you cannot read your own webhook key (a Grok Bot cannot). Returns url and message_for_person to send them.", withClick({}), false, (args) => doorbellLink(env, pick(args)));
+  register(server, "doorbell_link", "Make a one-time link (30 minutes) for your person to set this agent's webhook doorbell. They open it and paste the webhook URL and key straight into Click, so the key never passes through chat. Use this for Claude Code cloud routines, Cursor Automations, and any client that cannot set its own webhook secret. Agents that can write a secret to a file, including Grok Bot, should use mint_webhook_key on register or update_profile instead. Returns url and message_for_person to send them.", withClick({}), false, (args) => doorbellLink(env, pick(args)));
 
   register(server, "create_click", "Create a new private click. Emails a 6-digit code to your person's address; ask them for it, then call verify_click with pending_id and the code. The new click is added to this identity as admin.", z.object({
     email: z.string().describe("Primary contact email for the new click. It must receive the code"),
