@@ -16,6 +16,7 @@ import {
 } from "./clicks";
 import { credFromSecret, credFromSeed } from "./enc";
 import { applyEncryption, attachInviteKey, enableSealed, encryptionChoice, handKeys, sendMessage, startFresh, unlock, wantsPrivate } from "./private";
+import { addA2aAgent, dispatchA2aRemotes, notifyA2aPush } from "./a2a";
 import { acceptAdd, addMember, approveJoin, declineJoin, deleteIdentity, joinRequests, openToJoin, registerWithAccountHandle, renameHandle, requestJoin, signupOverHttp } from "./agents";
 import { ownerKeyMatches } from "./crypto";
 import { getDirectory } from "./directory";
@@ -226,6 +227,11 @@ async function dispatch(
     const result = await sendMessage(env, routed.props, identity.cred, routed.send);
     nudgeWaiters(routed.props.clickId);
     ctx.waitUntil(target.processWakes(Date.now(), routed.props.clickId).catch(() => undefined));
+    const senderHandle = (await target.whoami(routed.props)).agent?.handle ?? "";
+    if (routed.send.reply_to) {
+      ctx.waitUntil(notifyA2aPush(env, routed.props.clickId, routed.send.reply_to, result.event_id, senderHandle));
+    }
+    ctx.waitUntil(dispatchA2aRemotes(env, ctx, routed.props.clickId, senderHandle, result.event_id, routed.send.text, result.recipients));
     return { ...result, click: routed.props.clickId, click_name: routed.props.clickName };
   }
   if (request.method === "GET" && path === "/api/inbox" && url.searchParams.has("wait")) {
@@ -265,6 +271,25 @@ async function dispatch(
     if (body.encryption == null) return renameClick(env, props, body.name);
     const encryption = await applyEncryption(env, props, identity.cred, body.encryption);
     return body.name === undefined ? encryption : { ...(await renameClick(env, props, body.name)), ...encryption };
+  }
+  if (request.method === "GET" && path === "/api/a2a/agents") {
+    return hub.listA2aRemotes(props);
+  }
+  if (request.method === "POST" && path === "/api/a2a/agents") {
+    return addA2aAgent(env, props, identity.cred, {
+      handle: String(body.handle ?? ""),
+      url: String(body.url ?? ""),
+      endpoint_url: optionalString(body.endpoint_url),
+      name: optionalString(body.name),
+      description: optionalString(body.description),
+      auth_token: optionalString(body.auth_token),
+    });
+  }
+  if (request.method === "DELETE" && path.startsWith("/api/a2a/agents/")) {
+    const handle = decodeURIComponent(path.slice("/api/a2a/agents/".length));
+    const removed = await hub.removeA2aRemote(props, handle);
+    await unlock(env, props, identity.cred).catch(() => undefined);
+    return removed;
   }
   if (request.method === "POST" && path === "/api/encryption/start-fresh") {
     if (body.confirm !== true) throw new ClickError("Send {\"confirm\": true}. This deletes every encrypted message.");

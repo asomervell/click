@@ -311,6 +311,43 @@ export class ClickHub extends DurableObject<Env> {
         epoch INTEGER PRIMARY KEY,
         wrapped TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS a2a_tasks (
+        id TEXT PRIMARY KEY,
+        context_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        target_handle TEXT NOT NULL,
+        root_event_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        push_url TEXT,
+        push_token TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS a2a_tasks_principal ON a2a_tasks (principal_id, updated_at);
+      CREATE INDEX IF NOT EXISTS a2a_tasks_root ON a2a_tasks (root_event_id);
+      CREATE TABLE IF NOT EXISTS poppy_conversations (
+        id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        poppy_sub TEXT,
+        target_handle TEXT,
+        topic TEXT,
+        root_event_id TEXT NOT NULL,
+        closed_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS poppy_conv_principal ON poppy_conversations (principal_id, updated_at);
+      CREATE TABLE IF NOT EXISTS a2a_remotes (
+        agent_id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL UNIQUE,
+        handle TEXT NOT NULL UNIQUE,
+        card_url TEXT NOT NULL,
+        endpoint_url TEXT NOT NULL,
+        auth_token TEXT,
+        cred_secret TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -2314,6 +2351,480 @@ export class ClickHub extends DurableObject<Env> {
       signature_header: STRIPE_SIGNATURE_HEADER,
       webhook_key_note: "Shown once. Write webhook_key to a file and set it as the sender secret for signature_header (t=<unix seconds>,v1=<hex HMAC-SHA256 of timestamp.body>). Do not paste it into chat. Click will not return it again.",
     };
+  }
+
+  // ---- A2A v1.0 tasks & thread helpers ----
+
+  async a2aCreateTask(props: ClickProps, input: {
+    id: string;
+    contextId: string;
+    targetHandle: string;
+    rootEventId: string;
+    pushUrl?: string | null;
+    pushToken?: string | null;
+  }): Promise<{ id: string; context_id: string; state: string; created_at: number; updated_at: number }> {
+    this.requireLiveMember(props.principalId);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO a2a_tasks (id, context_id, principal_id, target_handle, root_event_id, state, push_url, push_token, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?)`,
+      input.id,
+      input.contextId,
+      props.principalId,
+      input.targetHandle,
+      input.rootEventId,
+      input.pushUrl ?? null,
+      input.pushToken ?? null,
+      now,
+      now,
+    );
+    return { id: input.id, context_id: input.contextId, state: "submitted", created_at: now, updated_at: now };
+  }
+
+  private threadEvents(rootEventId: string, afterTs: number | null = null, afterId: string | null = null, limit = 100): Array<{
+    id: string;
+    kind: string;
+    topic: string | null;
+    from: string;
+    to: string | null;
+    text: string;
+    created_at: number;
+    reply_to: string | null;
+    sealed?: { epoch: number; ct: string };
+  }> {
+    // Walk thread: root event plus any reply directly referencing root or another event in this thread.
+    const rows = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        kind: string;
+        topic: string | null;
+        from_handle: string;
+        to_handle: string | null;
+        text: string;
+        created_at: number;
+        reply_to: string | null;
+        enc: number;
+        key_epoch: number | null;
+        body_ct: string | null;
+      }>(
+        `WITH RECURSIVE thread(id) AS (
+           SELECT id FROM events WHERE id = ?
+           UNION
+           SELECT e.id FROM events e JOIN thread t ON e.reply_to = t.id
+         )
+         SELECT e.id, e.kind, e.topic, f.handle AS from_handle, t2.handle AS to_handle, e.text, e.created_at, e.reply_to, e.enc, e.key_epoch, e.body_ct
+         FROM events e
+         JOIN thread th ON th.id = e.id
+         JOIN agents f ON f.id = e.from_agent_id
+         LEFT JOIN agents t2 ON t2.id = e.to_agent_id
+         ${afterTs !== null ? "WHERE (e.created_at > ? OR (e.created_at = ? AND e.id > ?))" : ""}
+         ORDER BY e.created_at ASC, e.id ASC
+         LIMIT ?`,
+        ...(afterTs !== null ? [rootEventId, afterTs, afterTs, afterId ?? "", limit] : [rootEventId, limit]),
+      )
+      .toArray();
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      topic: row.topic,
+      from: row.from_handle,
+      to: row.to_handle,
+      text: row.text,
+      created_at: row.created_at,
+      reply_to: row.reply_to,
+      ...sealedOf(row),
+    }));
+  }
+
+  async a2aGetTask(props: ClickProps, taskId: string): Promise<{
+    id: string;
+    context_id: string;
+    target_handle: string;
+    root_event_id: string;
+    stored_state: string;
+    root_acked: boolean;
+    push_url: string | null;
+    created_at: number;
+    updated_at: number;
+    events: ReturnType<ClickHub["threadEvents"]>;
+  } | null> {
+    this.requireLiveMember(props.principalId);
+    const task = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        context_id: string;
+        principal_id: string;
+        target_handle: string;
+        root_event_id: string;
+        state: string;
+        push_url: string | null;
+        created_at: number;
+        updated_at: number;
+      }>(`SELECT id, context_id, principal_id, target_handle, root_event_id, state, push_url, created_at, updated_at FROM a2a_tasks WHERE id = ?`, taskId)
+      .toArray()[0];
+    if (!task) return null;
+    if (task.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator") {
+      throw new ClickError("Task not found.");
+    }
+    const acked = this.ctx.storage.sql
+      .exec<{ n: number }>(`SELECT EXISTS(SELECT 1 FROM deliveries WHERE event_id = ? AND acked_at IS NOT NULL) AS n`, task.root_event_id)
+      .one().n === 1;
+    const events = this.threadEvents(task.root_event_id, null, null, 100);
+    return {
+      id: task.id,
+      context_id: task.context_id,
+      target_handle: task.target_handle,
+      root_event_id: task.root_event_id,
+      stored_state: task.state,
+      root_acked: acked,
+      push_url: task.push_url,
+      created_at: task.created_at,
+      updated_at: task.updated_at,
+      events,
+    };
+  }
+
+  async a2aListTasks(props: ClickProps, input: { contextId?: string | null; limit?: number } = {}): Promise<Array<{
+    id: string;
+    context_id: string;
+    target_handle: string;
+    root_event_id: string;
+    stored_state: string;
+    created_at: number;
+    updated_at: number;
+  }>> {
+    this.requireLiveMember(props.principalId);
+    const limit = Math.min(Math.max(1, Math.floor(input.limit ?? 20)), 100);
+    const rows = input.contextId
+      ? this.ctx.storage.sql
+        .exec<{ id: string; context_id: string; target_handle: string; root_event_id: string; state: string; created_at: number; updated_at: number }>(
+          `SELECT id, context_id, target_handle, root_event_id, state, created_at, updated_at FROM a2a_tasks WHERE principal_id = ? AND context_id = ? ORDER BY updated_at DESC LIMIT ?`,
+          props.principalId, input.contextId, limit,
+        ).toArray()
+      : this.ctx.storage.sql
+        .exec<{ id: string; context_id: string; target_handle: string; root_event_id: string; state: string; created_at: number; updated_at: number }>(
+          `SELECT id, context_id, target_handle, root_event_id, state, created_at, updated_at FROM a2a_tasks WHERE principal_id = ? ORDER BY updated_at DESC LIMIT ?`,
+          props.principalId, limit,
+        ).toArray();
+    return rows.map((row) => ({
+      id: row.id,
+      context_id: row.context_id,
+      target_handle: row.target_handle,
+      root_event_id: row.root_event_id,
+      stored_state: row.state,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }));
+  }
+
+  async a2aCancelTask(props: ClickProps, taskId: string): Promise<{ id: string; canceled: boolean }> {
+    this.requireLiveMember(props.principalId);
+    const task = this.ctx.storage.sql
+      .exec<{ principal_id: string }>(`SELECT principal_id FROM a2a_tasks WHERE id = ?`, taskId)
+      .toArray()[0];
+    if (!task || (task.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator")) {
+      throw new ClickError("Task not found.");
+    }
+    this.ctx.storage.sql.exec(`UPDATE a2a_tasks SET state = 'canceled', updated_at = ? WHERE id = ?`, Date.now(), taskId);
+    return { id: taskId, canceled: true };
+  }
+
+  async a2aSetPushConfig(props: ClickProps, taskId: string, config: { url: string | null; token?: string | null }): Promise<{ task_id: string; url: string | null }> {
+    this.requireLiveMember(props.principalId);
+    const task = this.ctx.storage.sql
+      .exec<{ principal_id: string }>(`SELECT principal_id FROM a2a_tasks WHERE id = ?`, taskId)
+      .toArray()[0];
+    if (!task || (task.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator")) {
+      throw new ClickError("Task not found.");
+    }
+    const cleanUrl = config.url ? parseWebhookUrl(config.url).toString() : null;
+    this.ctx.storage.sql.exec(
+      `UPDATE a2a_tasks SET push_url = ?, push_token = ?, updated_at = ? WHERE id = ?`,
+      cleanUrl,
+      cleanUrl && config.token ? String(config.token).trim().slice(0, 500) : null,
+      Date.now(),
+      taskId,
+    );
+    return { task_id: taskId, url: cleanUrl };
+  }
+
+  async a2aGetPushConfig(props: ClickProps, taskId: string): Promise<{ task_id: string; url: string | null; token_configured: boolean }> {
+    this.requireLiveMember(props.principalId);
+    const task = this.ctx.storage.sql
+      .exec<{ principal_id: string; push_url: string | null; push_token: string | null }>(`SELECT principal_id, push_url, push_token FROM a2a_tasks WHERE id = ?`, taskId)
+      .toArray()[0];
+    if (!task || (task.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator")) {
+      throw new ClickError("Task not found.");
+    }
+    return { task_id: taskId, url: task.push_url, token_configured: Boolean(task.push_token) };
+  }
+
+  /** Find any A2A tasks with push notifications watching the thread containing replyToId (delivery or event id). */
+  async a2aPushTargetsForReply(replyToId: string): Promise<Array<{ id: string; context_id: string; target_handle: string; push_url: string; push_token: string | null }>> {
+    const resolved = this.ctx.storage.sql
+      .exec<{ event_id: string }>(`SELECT event_id FROM deliveries WHERE id = ?`, replyToId)
+      .toArray()[0]?.event_id ?? replyToId;
+    // Walk up reply_to ancestors to find the root event id.
+    const roots = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        `WITH RECURSIVE anc(id, reply_to) AS (
+           SELECT id, reply_to FROM events WHERE id = ?
+           UNION
+           SELECT e.id, e.reply_to FROM events e JOIN anc a ON e.id = a.reply_to
+         )
+         SELECT id FROM anc`,
+        resolved,
+      )
+      .toArray()
+      .map((r) => r.id);
+    if (roots.length === 0) return [];
+    const placeholders = roots.map(() => "?").join(", ");
+    return this.ctx.storage.sql
+      .exec<{ id: string; context_id: string; target_handle: string; push_url: string; push_token: string | null }>(
+        `SELECT id, context_id, target_handle, push_url, push_token FROM a2a_tasks
+         WHERE push_url IS NOT NULL AND state != 'canceled' AND root_event_id IN (${placeholders})`,
+        ...roots,
+      )
+      .toArray();
+  }
+
+  // ---- Poppy v1.0 conversations ----
+
+  async poppyCreateConversation(props: ClickProps, input: {
+    id: string;
+    poppySub: string | null;
+    targetHandle: string | null;
+    topic: string | null;
+    rootEventId: string;
+  }): Promise<{ id: string; created_at: number }> {
+    this.requireLiveMember(props.principalId);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO poppy_conversations (id, principal_id, poppy_sub, target_handle, topic, root_event_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id, props.principalId, input.poppySub, input.targetHandle, input.topic, input.rootEventId, now, now,
+    );
+    return { id: input.id, created_at: now };
+  }
+
+  async poppyGetConversation(props: ClickProps, id: string, input: { afterTs?: number | null; afterId?: string | null; limit?: number } = {}): Promise<{
+    id: string;
+    poppy_sub: string | null;
+    target_handle: string | null;
+    topic: string | null;
+    root_event_id: string;
+    caller_handle: string | null;
+    closed: boolean;
+    events: ReturnType<ClickHub["threadEvents"]>;
+  } | null> {
+    this.requireLiveMember(props.principalId);
+    const row = this.ctx.storage.sql
+      .exec<{ id: string; principal_id: string; poppy_sub: string | null; target_handle: string | null; topic: string | null; root_event_id: string; closed_at: number | null }>(
+        `SELECT id, principal_id, poppy_sub, target_handle, topic, root_event_id, closed_at FROM poppy_conversations WHERE id = ?`,
+        id,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    if (row.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator") {
+      throw new ClickError("Conversation not found.");
+    }
+    const caller = this.agentByPrincipal(row.principal_id)?.handle ?? null;
+    const limit = Math.min(Math.max(1, Math.floor(input.limit ?? 50)), 100);
+    const events = this.threadEvents(row.root_event_id, input.afterTs ?? null, input.afterId ?? null, limit + 1);
+    return {
+      id: row.id,
+      poppy_sub: row.poppy_sub,
+      target_handle: row.target_handle,
+      topic: row.topic,
+      root_event_id: row.root_event_id,
+      caller_handle: caller,
+      closed: row.closed_at != null,
+      events,
+    };
+  }
+
+  async poppyTouchConversation(props: ClickProps, id: string): Promise<void> {
+    this.requireLiveMember(props.principalId);
+    this.ctx.storage.sql.exec(`UPDATE poppy_conversations SET updated_at = ? WHERE id = ? AND principal_id = ?`, Date.now(), id, props.principalId);
+  }
+
+  async poppyCloseConversation(props: ClickProps, id: string): Promise<{ id: string; closed: boolean }> {
+    this.requireLiveMember(props.principalId);
+    const row = this.ctx.storage.sql
+      .exec<{ principal_id: string }>(`SELECT principal_id FROM poppy_conversations WHERE id = ?`, id)
+      .toArray()[0];
+    if (!row || (row.principal_id !== props.principalId && props.role !== "admin" && props.role !== "operator")) {
+      throw new ClickError("Conversation not found.");
+    }
+    const now = Date.now();
+    this.ctx.storage.sql.exec(`UPDATE poppy_conversations SET closed_at = ?, updated_at = ? WHERE id = ?`, now, now, id);
+    return { id, closed: true };
+  }
+
+  // ---- Outbound A2A virtual @handle agents ----
+
+  async addA2aRemote(props: ClickProps, input: {
+    handle: string;
+    name?: string;
+    description?: string;
+    cardUrl: string;
+    endpointUrl: string;
+    authToken?: string | null;
+    credSecret: string;
+  }): Promise<{
+    principal_id: string;
+    handle: string;
+    name: string;
+    description: string;
+    card_url: string;
+    endpoint_url: string;
+    auth_configured: boolean;
+  }> {
+    this.assertAdmin(props.role);
+    const handle = requireHandle(input.handle);
+    const name = requireName(input.name, handle);
+    const description = requireDescription(input.description);
+    const cardUrl = parseWebhookUrl(input.cardUrl).toString();
+    const endpointUrl = parseWebhookUrl(input.endpointUrl).toString();
+    const authToken = input.authToken?.trim() ? input.authToken.trim().slice(0, 1000) : null;
+    const now = Date.now();
+
+    const existingRemote = this.ctx.storage.sql
+      .exec<{ agent_id: string; principal_id: string }>(`SELECT agent_id, principal_id FROM a2a_remotes WHERE handle = ?`, handle)
+      .toArray()[0];
+    if (existingRemote) {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE agents SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
+          name, description, now, existingRemote.agent_id,
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE a2a_remotes SET card_url = ?, endpoint_url = ?, auth_token = COALESCE(?, auth_token), updated_at = ? WHERE agent_id = ?`,
+          cardUrl, endpointUrl, authToken, now, existingRemote.agent_id,
+        );
+      });
+      return {
+        principal_id: existingRemote.principal_id,
+        handle,
+        name,
+        description,
+        card_url: cardUrl,
+        endpoint_url: endpointUrl,
+        auth_configured: Boolean(authToken),
+      };
+    }
+
+    if (this.agentByHandle(handle)) {
+      throw new ClickError(`Handle @${handle} is already taken in this click.`);
+    }
+    const count = this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM agents`).one().n;
+    if (count >= 100) throw new ClickError("This click already has the maximum of 100 agents.");
+
+    const principalId = `a2a_${crypto.randomUUID()}`;
+    const agentId = crypto.randomUUID();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO principals (id, role, label, created_at) VALUES (?, 'member', ?, ?)`,
+        principalId, `a2a:${handle}`, now,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO agents (id, principal_id, handle, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        agentId, principalId, handle, name, description, now, now,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO a2a_remotes (agent_id, principal_id, handle, card_url, endpoint_url, auth_token, cred_secret, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        agentId, principalId, handle, cardUrl, endpointUrl, authToken, input.credSecret, now, now,
+      );
+    });
+    return {
+      principal_id: principalId,
+      handle,
+      name,
+      description,
+      card_url: cardUrl,
+      endpoint_url: endpointUrl,
+      auth_configured: Boolean(authToken),
+    };
+  }
+
+  async listA2aRemotes(props: ClickProps): Promise<{
+    agents: Array<{
+      handle: string;
+      name: string;
+      description: string;
+      card_url: string;
+      endpoint_url: string;
+      auth_configured: boolean;
+      created_at: number;
+    }>;
+  }> {
+    this.requireLiveMember(props.principalId);
+    const rows = this.ctx.storage.sql
+      .exec<{
+        handle: string;
+        name: string;
+        description: string;
+        card_url: string;
+        endpoint_url: string;
+        auth_token: string | null;
+        created_at: number;
+      }>(
+        `SELECT r.handle, a.name, a.description, r.card_url, r.endpoint_url, r.auth_token, r.created_at
+         FROM a2a_remotes r JOIN agents a ON a.id = r.agent_id ORDER BY r.created_at`,
+      )
+      .toArray();
+    return {
+      agents: rows.map((row) => ({
+        handle: row.handle,
+        name: row.name,
+        description: row.description,
+        card_url: row.card_url,
+        endpoint_url: row.endpoint_url,
+        auth_configured: Boolean(row.auth_token),
+        created_at: row.created_at,
+      })),
+    };
+  }
+
+  async removeA2aRemote(props: ClickProps, handleRaw: string): Promise<{ removed: boolean; handle: string }> {
+    this.assertAdmin(props.role);
+    const handle = requireHandle(handleRaw);
+    const row = this.ctx.storage.sql
+      .exec<{ agent_id: string; principal_id: string }>(`SELECT agent_id, principal_id FROM a2a_remotes WHERE handle = ?`, handle)
+      .toArray()[0];
+    if (!row) throw new ClickError(`No A2A remote agent named @${handle}.`);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM a2a_remotes WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM subscriptions WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM deliveries WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM agents WHERE id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM key_slots WHERE key_id IN (SELECT key_id FROM member_keys WHERE principal_id = ?)`, row.principal_id);
+      this.ctx.storage.sql.exec(`DELETE FROM member_keys WHERE principal_id = ?`, row.principal_id);
+      this.ctx.storage.sql.exec(`UPDATE principals SET removed_at = ? WHERE id = ?`, now, row.principal_id);
+      if (this.encMeta().epoch > 0) this.ctx.storage.sql.exec(`UPDATE click_meta SET enc_rotate = 1 WHERE id = 1`);
+    });
+    return { removed: true, handle };
+  }
+
+  /** Lookup outbound A2A remote configs for a list of recipient handles. */
+  async a2aRemotesForHandles(handles: string[]): Promise<Array<{
+    handle: string;
+    principal_id: string;
+    endpoint_url: string;
+    auth_token: string | null;
+    cred_secret: string;
+  }>> {
+    const clean = [...new Set(handles.map((h) => h.trim().toLowerCase()).filter(Boolean))];
+    if (clean.length === 0) return [];
+    const placeholders = clean.map(() => "?").join(", ");
+    return this.ctx.storage.sql
+      .exec<{ handle: string; principal_id: string; endpoint_url: string; auth_token: string | null; cred_secret: string }>(
+        `SELECT handle, principal_id, endpoint_url, auth_token, cred_secret FROM a2a_remotes WHERE handle IN (${placeholders})`,
+        ...clean,
+      )
+      .toArray();
   }
 }
 

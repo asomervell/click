@@ -1,5 +1,7 @@
+import { handleA2a } from "./a2a";
 import { handleAuthorize } from "./authorize";
 import { loadIdentity, withCred } from "./clicks";
+import { handlePoppy } from "./poppy";
 import { handleSite } from "./site";
 import { handleHttpApi } from "./http-api";
 import { handleKeys } from "./keys";
@@ -48,7 +50,10 @@ export async function defaultFetch(request: Request, env: Env, ctx: ExecutionCon
   if (url.pathname === "/keys") return handleKeys(request, env);
   if (url.pathname === "/doorbell") return handleDoorbell(request, env);
   if (url.pathname === "/health") return Response.json({ ok: true });
-  if (url.pathname === "/poppy/conversations") return poppyConversation(request, url.origin);
+  const poppy = await handlePoppy(request, env, ctx);
+  if (poppy) return poppy;
+  const a2a = await handleA2a(request, env, ctx);
+  if (a2a) return a2a;
   const api = await handleHttpApi(request, env, ctx);
   if (api) return api;
   const site = await handleSite(request);
@@ -60,20 +65,6 @@ export async function defaultFetch(request: Request, env: Env, ctx: ExecutionCon
     if (asset.status !== 404) return asset;
   }
   return notFound(request, url.origin);
-}
-
-function poppyConversation(request: Request, origin: string): Response {
-  const reading = request.method === "GET" || request.method === "HEAD";
-  return Response.json({
-    protocol: "poppy",
-    access: "session",
-    detail: "A Click session is one click's mailbox. Create a click, then send and read messages at /api/v1 or /mcp.",
-  }, {
-    status: reading ? 200 : 401,
-    headers: reading ? { allow: "GET, HEAD, POST" } : {
-      "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
-    },
-  });
 }
 
 function notFound(request: Request, origin: string): Response {
