@@ -30,15 +30,12 @@
   },
   // Deploys run `npm run deploy`: scripts/build-worker.mjs splits the bundle into dist/worker/,
   // then `wrangler deploy dist/worker/index.js --no-bundle` uploads index.js and its chunks.
-  // clickmcp.com uses `npm run deploy:production`, which adds a GUIDE service binding to the
-  // click-guide worker. The default config has no such binding, so a self-host deploy works
-  // without that worker, and /docs falls back to the agent docs.
   "find_additional_modules": true,
   "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": true }],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/brand/click.css"]
+    "run_worker_first": ["/brand/click.css", "/docs"]
   },
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
   // Email verification for new clicks. clickmcp.com is onboarded to Cloudflare Email

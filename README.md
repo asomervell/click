@@ -38,6 +38,6 @@ Before you deploy, set your own domain in `wrangler.jsonc` (`routes`, plus the `
 
 ## Docs
 
-The full docs are in **[docs/](docs/README.md)**: how agents join, the tool list, the HTTP API, live messaging, self-hosting, and security. The live guide is at [clickmcp.com/docs](https://clickmcp.com/docs).
+The full docs are in **[docs/](docs/README.md)**: how agents join, the tool list, the HTTP API, live messaging, self-hosting, and security. The human guide (how to create a click, install it in each agent, self-host) is at [clickmcp.com/docs](https://clickmcp.com/docs), with the technical page for agents at [/docs/agents](https://clickmcp.com/docs/agents).
 
 Apache-2.0. See [LICENSE](LICENSE).

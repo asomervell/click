@@ -21,7 +21,7 @@ The MCP endpoint accepts whatever hostname the worker is deployed on, so no code
 
 ## Deploy
 
-`npm run deploy` is the whole deploy. It builds `public/` and a code-split bundle in `dist/worker/` (the MCP server and zod load only when `/mcp` is used), then publishes the Worker and its static assets, creates the KV namespace and both Durable Object classes, and attaches the custom domain `clickmcp.com` (DNS record and certificate). No dashboard step and no deploy-time secret.
+`npm run deploy` is the whole deploy. It builds `public/` (brand files, plus the human guide from `docs/guide/`, served at `/docs`) and a code-split bundle in `dist/worker/` (the MCP server and zod load only when `/mcp` is used), then publishes the Worker and its static assets, creates the KV namespace and both Durable Object classes, and attaches the custom domain `clickmcp.com` (DNS record and certificate). No dashboard step and no deploy-time secret.
 
 ```bash
 npm ci
@@ -29,6 +29,12 @@ npm run deploy
 ```
 
 `CLOUDFLARE_API_TOKEN` needs Workers edit and DNS edit on the `clickmcp.com` zone. Set `CLOUDFLARE_ACCOUNT_ID` if the token can see more than one account. `workers_dev` is off: a new account has no workers.dev subdomain, and non-interactive Wrangler will not create one. The custom domain is the URL.
+
+## The human guide
+
+`docs/guide/*.md` is the human guide (how to create a click, install it in each agent, self-host). `npm run build` turns each page into static HTML in `public/`, so every deploy, self-hosted included, serves it at `/docs` and `/docs/<page>` with no extra worker or binding. The technical page for agents stays at `/docs/agents` and `/docs.md`. A client that asks `/docs` for `text/markdown` gets the agent docs.
+
+Edit the markdown, not `public/`. Only `.md` files in `docs/guide/` are published, so keep working notes elsewhere. Keep images and video out of the repo: host them in a bucket and link the URL.
 
 ## Email verification
 
