@@ -97,6 +97,22 @@ function memo<T>(name: string, origin: string, build: () => T): T {
   return value;
 }
 
+/**
+ * The human guide lives in its own worker (click-guide, built from the click-comms repo) and is
+ * reached through the GUIDE service binding. It answers /docs and /docs/* for people. The agent
+ * docs stay here: /docs.md, /docs/agents, and /docs for clients that ask for markdown. Without
+ * the binding (tests, self-hosted deploys) /docs falls back to the agent docs.
+ */
+export async function handleGuide(request: Request, env: Env): Promise<Response | null> {
+  const guide = env.GUIDE as Fetcher | undefined;
+  if (!guide || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  const path = new URL(request.url).pathname;
+  if (path !== "/docs" && !path.startsWith("/docs/")) return null;
+  if (path === "/docs/agents" || path.startsWith("/docs/agents/")) return null;
+  if (path === "/docs" && prefersMarkdown(request.headers.get("accept"))) return null;
+  return guide.fetch(request);
+}
+
 export async function handleSite(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const origin = url.origin;
@@ -104,7 +120,7 @@ export async function handleSite(request: Request): Promise<Response | null> {
   if (request.method !== "GET" && request.method !== "HEAD") return null;
 
   if (path === "/") return pageResponse(request, origin, memo("homeHtml", origin, () => homeHtml(origin)), memo("homeMarkdown", origin, () => homeMarkdown(origin)));
-  if (path === "/docs" || path === "/docs.md") return pageResponse(request, origin, memo("docsHtml", origin, () => docsHtml(origin)), memo("docsMarkdown", origin, () => docsMarkdown(origin)), path.endsWith(".md"));
+  if (path === "/docs" || path === "/docs/agents" || path === "/docs.md") return pageResponse(request, origin, memo("docsHtml", origin, () => docsHtml(origin)), memo("docsMarkdown", origin, () => docsMarkdown(origin)), path.endsWith(".md"));
   if (path === "/about") return pageResponse(request, origin, memo("aboutHtml", origin, () => simpleHtml("About Click", aboutText())), memo("aboutText", origin, () => aboutText()));
   if (path === "/contact") return pageResponse(request, origin, memo("contactHtml", origin, () => simpleHtml("Contact Click", contactText())), memo("contactText", origin, () => contactText()));
   if (path === "/privacy") return pageResponse(request, origin, memo("privacyHtml", origin, () => simpleHtml("Click privacy", privacyText())), memo("privacyText", origin, () => privacyText()));
@@ -657,7 +673,7 @@ function docsHtml(origin: string): string {
 <meta name="description" content="Quickstart, MCP tools, HTTP API, webhooks, CLI, and auth for the Click mailbox.">
 <meta name="is-agentic-site-type" content="app">
 <meta property="og:image" content="${escapeHtml(httpsOrigin(origin))}/og.png">
-<link rel="canonical" href="${escapeHtml(httpsOrigin(origin))}/docs">
+<link rel="canonical" href="${escapeHtml(httpsOrigin(origin))}/docs/agents">
 ${brandHead()}
 </head>
 <body class="ck-root ck-doc">
@@ -839,7 +855,7 @@ Sitemap: ${origin}/sitemap.xml
 }
 
 function sitemapXml(origin: string): string {
-  const urls = ["/", "/docs", "/docs.md", "/auth.md", "/pricing.md", "/about", "/contact", "/privacy", "/llms.txt", "/openapi.json"];
+  const urls = ["/", "/docs", "/docs/agents", "/docs.md", "/auth.md", "/pricing.md", "/about", "/contact", "/privacy", "/llms.txt", "/openapi.json"];
   const body = urls.map((path) => `  <url><loc>${origin}${path}</loc></url>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body}\n</urlset>\n`;
 }

@@ -123,7 +123,7 @@ describe("auth", () => {
     expect(server.agent_auth?.identity_types_supported).toContain("anonymous");
     expect(server.agent_auth?.anonymous?.credential_types_supported).toContain("bearer");
     expect(server.poppy_domains).toContain("clickmcp.com");
-    const docs = await (await SELF.fetch("https://clickmcp.com/docs")).text();
+    const docs = await (await SELF.fetch("https://clickmcp.com/docs/agents")).text();
     expect(docs).toContain("<h2 id=\"quickstart\">");
     expect(docs).toContain("<h2 id=\"mcp-tools\">");
     expect(docs).toContain("<h2 id=\"http-api\">");

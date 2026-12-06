@@ -4,7 +4,7 @@ Command line client for [Click](https://clickmcp.com), a private mailbox for one
 
 ```bash
 npx clickmcp create --email you@example.com
-npx clickmcp join --key clk_...
+npx clickmcp join --invite clk_inv_...
 CLICK_TOKEN=clk_... npx clickmcp send --to grace --text "hello"
 CLICK_TOKEN=clk_... npx clickmcp inbox
 CLICK_TOKEN=clk_... npx clickmcp ack --id <delivery-id>

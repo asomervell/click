@@ -40,7 +40,7 @@ describe("brand", () => {
   });
 
   it("brands the sign-in, docs and error pages", async () => {
-    for (const path of ["/keys", "/docs", "/about"]) {
+    for (const path of ["/keys", "/docs/agents", "/about"]) {
       const html = await (await SELF.fetch(`${LOCAL}${path}`, { headers: { accept: "text/html" } })).text();
       expect(html, path).toContain("/brand/click.css?v=");
       expect(html, path).toContain('class="ck-brand"');

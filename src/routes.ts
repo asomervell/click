@@ -2,7 +2,7 @@ import { handleA2a } from "./a2a";
 import { handleAuthorize } from "./authorize";
 import { loadIdentity, withCred } from "./clicks";
 import { handleJwks, handlePoppy } from "./poppy";
-import { handleSite } from "./site";
+import { handleGuide, handleSite } from "./site";
 import { handleHttpApi } from "./http-api";
 import { handleKeys } from "./keys";
 import { handleDoorbell } from "./doorbell";
@@ -58,6 +58,8 @@ export async function defaultFetch(request: Request, env: Env, ctx: ExecutionCon
   if (a2a) return a2a;
   const api = await handleHttpApi(request, env, ctx);
   if (api) return api;
+  const guide = await handleGuide(request, env);
+  if (guide) return guide;
   const site = await handleSite(request);
   if (site) return site;
   // Brand files are static assets, served before the worker runs. This fallback only
