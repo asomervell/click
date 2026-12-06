@@ -483,9 +483,7 @@ async function ring(env: Env, clickId: string): Promise<void> {
 
 export async function mcpResponse(request: Request, env: Env, ctx: ExecutionContext, identity: Identity): Promise<Response> {
   const origin = new URL(request.url).origin;
-  const hostname = new URL(request.url).hostname;
-  const allowedHostnames = ["clickmcp.com", "localhost", "127.0.0.1", "::1"];
-  if (hostname.endsWith(".workers.dev")) allowedHostnames.push(hostname);
+  const allowedHostnames = mcpHostnames(new URL(request.url).hostname);
   // 2026-07-28 (MCP 2.0) requests are served from the low-level Server. The SDK picks the
   // instance with an instanceof check that fails when the bundle holds two copies of McpServer
   // (it does under vitest), which turned every modern request into a 500. The Server is what
@@ -561,6 +559,16 @@ async function rememberToolsList(key: string, response: Response): Promise<void>
   } catch {
     // Not cacheable; the next call builds it again.
   }
+}
+
+/**
+ * Hostnames the MCP endpoint accepts in Host and Origin. Cloudflare only hands this worker
+ * requests for the routes in wrangler.jsonc, so the request's own hostname is the deployment's
+ * hostname (clickmcp.com, a self-hosted domain, or workers.dev). Loopback stays allowed for
+ * wrangler dev. Browser requests from any other origin are still refused.
+ */
+export function mcpHostnames(hostname: string): string[] {
+  return [...new Set([hostname, "localhost", "127.0.0.1", "::1"])];
 }
 
 function hostAllowed(request: Request, allowed: string[]): boolean {

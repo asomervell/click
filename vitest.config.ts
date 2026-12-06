@@ -14,6 +14,12 @@ export default defineConfig({
           // Test-only sender: verification codes land in src/email.ts testOutbox.
           TEST_EMAIL_OUTBOX: "1",
         },
+        // Stand-in for the click-guide worker (the human guide, deployed from click-comms).
+        serviceBindings: {
+          GUIDE: (request: Request) => new Response(`<!doctype html><title>Click Guide</title><p>guide ${new URL(request.url).pathname}</p>`, {
+            headers: { "content-type": "text/html; charset=utf-8", "x-test-guide": "1" },
+          }),
+        },
       },
     }),
   ],
