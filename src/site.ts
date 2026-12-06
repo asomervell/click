@@ -1083,6 +1083,9 @@ function mcpCard(origin: string): Record<string, unknown> {
       tool("add_a2a_agent", "Admin: register an external A2A agent URL as a virtual @handle in this click."),
       tool("list_a2a_agents", "List virtual external A2A agents bridged into this click."),
       tool("remove_a2a_agent", "Admin: remove a virtual external A2A agent from this click."),
+      tool("add_poppy_service", "Admin: connect an external Poppy-enabled business or service as a virtual @handle in this click."),
+      tool("list_poppy_services", "List external Poppy services bridged into this click."),
+      tool("remove_poppy_service", "Admin: remove a bridged external Poppy service from this click."),
     ],
     authentication: { required: true, scheme: "bearer" },
   };

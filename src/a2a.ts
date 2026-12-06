@@ -22,6 +22,7 @@ import { handKeys, openPage, sendMessage } from "./private";
 import { ClickError, type Identity, type PublicAgent } from "./types";
 import { parseWebhookUrl, requireHandle } from "./validate";
 import { nudgeWaiters } from "./wait";
+import { dispatchPoppyRemotes } from "./poppy";
 import { signDoorbell, STRIPE_SIGNATURE_HEADER } from "./webhook";
 
 export const A2A_VERSION = "1.0";
@@ -299,10 +300,11 @@ async function executeSendMessage(
     await hub.a2aSetPushConfig(props, taskId, { url: pushUrl, token: pushToken });
   }
 
-  // Also dispatch if the target is a virtual external A2A agent.
+  // Also dispatch if the target is a virtual external A2A agent or Poppy service.
   const senderProfile = await hub.whoami(props);
   const fromHandle = senderProfile.agent?.handle ?? "a2a-client";
   ctx.waitUntil(dispatchA2aRemotes(env, ctx, props.clickId, fromHandle, sent.event_id, text, sent.recipients));
+  ctx.waitUntil(dispatchPoppyRemotes(env, ctx, props.clickId, fromHandle, sent.event_id, replyTo, text, sent.recipients));
 
   const blocking = waitForCompletion || configuration.blocking === true;
   if (blocking) {

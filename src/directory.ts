@@ -174,6 +174,13 @@ export class ClickDirectory extends DurableObject<Env> {
         account_id TEXT NOT NULL,
         at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS server_keys (
+        kid TEXT PRIMARY KEY,
+        alg TEXT NOT NULL,
+        public_jwk TEXT NOT NULL,
+        private_jwk TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS account_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ip_hash TEXT NOT NULL,
@@ -859,5 +866,53 @@ export class ClickDirectory extends DurableObject<Env> {
 
   private hasOtherLiveMembership(accountId: string, clickId: string): boolean {
     return this.membershipRows(accountId).some((row) => row.click_id !== clickId && row.left_at == null && row.live === 1);
+  }
+
+  /** Return Click's persistent Ed25519 Poppy-Session signing keypair, generating it on first use. */
+  async getPoppySigningKey(): Promise<{ kid: string; alg: "EdDSA"; publicJwk: Record<string, unknown>; privateJwk: JsonWebKey }> {
+    const existing = this.ctx.storage.sql
+      .exec<{ kid: string; alg: string; public_jwk: string; private_jwk: string }>(
+        `SELECT kid, alg, public_jwk, private_jwk FROM server_keys WHERE alg = 'EdDSA' ORDER BY created_at DESC LIMIT 1`,
+      )
+      .toArray()[0];
+    if (existing) {
+      return {
+        kid: existing.kid,
+        alg: "EdDSA",
+        publicJwk: JSON.parse(existing.public_jwk) as Record<string, unknown>,
+        privateJwk: JSON.parse(existing.private_jwk) as JsonWebKey,
+      };
+    }
+    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const rawPublic = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+    const rawPrivate = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+    const kid = `click-poppy-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const publicJwk: Record<string, unknown> = {
+      kty: rawPublic.kty ?? "OKP",
+      crv: rawPublic.crv ?? "Ed25519",
+      x: rawPublic.x,
+      kid,
+      use: "sig",
+      alg: "EdDSA",
+    };
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO server_keys (kid, alg, public_jwk, private_jwk, created_at) VALUES (?, 'EdDSA', ?, ?, ?)`,
+      kid,
+      JSON.stringify(publicJwk),
+      JSON.stringify(rawPrivate),
+      now,
+    );
+    return { kid, alg: "EdDSA", publicJwk, privateJwk: rawPrivate };
+  }
+
+  /** Return Click's public JWKS (served at /.well-known/jwks.json) for verifying outbound Poppy-Session JWTs. */
+  async getJwks(): Promise<{ keys: Array<Record<string, unknown>> }> {
+    const current = await this.getPoppySigningKey();
+    const rows = this.ctx.storage.sql
+      .exec<{ public_jwk: string }>(`SELECT public_jwk FROM server_keys ORDER BY created_at DESC LIMIT 4`)
+      .toArray();
+    const keys = rows.length > 0 ? rows.map((r) => JSON.parse(r.public_jwk) as Record<string, unknown>) : [current.publicJwk];
+    return { keys };
   }
 }

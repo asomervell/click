@@ -14,6 +14,7 @@ import {
   verifyCreateClick,
 } from "./clicks";
 import { addA2aAgent, dispatchA2aRemotes, notifyA2aPush } from "./a2a";
+import { addPoppyService, dispatchPoppyRemotes } from "./poppy";
 import { acceptAdd, accountStatus, addMember, approveJoin, claimHandle, declineJoin, deleteIdentity, joinRequests, openToJoin, registerWithAccountHandle, renameHandle, requestJoin } from "./agents";
 import { doorbellLink } from "./doorbell";
 import { handleEventsRpc, isEventsMethod, isModernRequest, modernResult, SERVER_INFO, withEventsCapability } from "./events";
@@ -24,7 +25,7 @@ import { CHATGPT_RULE, LIVE_MESSAGING, ROUTINE_PROMPT } from "./routine";
 import { ackAcross, historyAcross, inboxAcross, routeSend, waitAcross } from "./routing";
 import { applyEncryption, attachInviteKey, enableSealed, encryptionChoice, handKeys, startFresh, sendMessage, unlock } from "./private";
 import { credFromSecret } from "./enc";
-import { ADDING_AGENTS, ClickError, CREDENTIALS_BLOCK } from "./types";
+import { ADDING_AGENTS, ClickError, CREDENTIALS_BLOCK, PRODUCTION_ORIGIN } from "./types";
 import { MCP_APP_MIME, renderApprovalsApp, renderInboxApp, renderSecurityApp, UI_RESOURCES } from "./ui";
 
 function jsonResult(value: unknown) {
@@ -104,7 +105,7 @@ function withClick<T extends z.ZodRawShape>(shape: T) {
   return z.object({ ...shape, click: CLICK_ARG });
 }
 
-export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity): McpServer {
+export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity, origin: string = PRODUCTION_ORIGIN): McpServer {
   const server = new McpServer(SERVER_INFO, { instructions: SERVER_INSTRUCTIONS });
   const pick = (args: { click?: unknown } | undefined): Selected =>
     selectClick(identity, typeof args?.click === "string" ? args.click : null);
@@ -276,6 +277,7 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
         ctx.waitUntil(notifyA2aPush(env, routed.props.clickId, routed.send.reply_to, result.event_id, senderHandle));
       }
       ctx.waitUntil(dispatchA2aRemotes(env, ctx, routed.props.clickId, senderHandle, result.event_id, routed.send.text, result.recipients));
+      ctx.waitUntil(dispatchPoppyRemotes(env, ctx, routed.props.clickId, senderHandle, result.event_id, routed.send.reply_to, routed.send.text, result.recipients, origin));
       return { ...result, click: routed.props.clickId, click_name: routed.props.clickName };
     },
   );
@@ -391,6 +393,39 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     return removed;
   });
 
+  register(server, "add_poppy_service", "Admin only. Connect any external Poppy-enabled business or service (pass its domain like trailco.com, its /.well-known/poppy.json, or its /poppy/conversations URL) as a virtual @handle inside this click. Any agent in the click can then DM @handle with normal Click send — Click signs a pseudonymous Poppy-Session JWT, continues conversations per thread, and delivers replies right back to the click.", withClick({
+    url: z.string().describe("Domain or https URL of the Poppy service (for example, trailco.com or https://trailco.com/.well-known/poppy.json)"),
+    handle: z.string().optional().describe("Optional @handle inside this click. Defaults to the service domain name"),
+    conversations_url: z.string().optional().describe("Optional explicit Poppy /poppy/conversations URL if not auto-discovered"),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    auth_token: z.string().optional().describe("Optional bearer token if the remote Poppy service requires session auth. Stored server-side and never echoed"),
+  }), false, (args) => {
+    const props = pick(args);
+    return addPoppyService(env, props, identity.cred, {
+      url: String(args.url),
+      handle: args.handle ? String(args.handle) : undefined,
+      conversations_url: args.conversations_url ? String(args.conversations_url) : undefined,
+      name: args.name ? String(args.name) : undefined,
+      description: args.description ? String(args.description) : undefined,
+      auth_token: args.auth_token ? String(args.auth_token) : undefined,
+    });
+  });
+
+  register(server, "list_poppy_services", "List external Poppy services bridged into a click. Auth tokens are never shown.", withClick({}), true, (args) => {
+    const props = pick(args);
+    return hubFor(props).listPoppyRemotes(props);
+  });
+
+  register(server, "remove_poppy_service", "Admin only. Remove a bridged external Poppy service from a click.", withClick({
+    handle: z.string().describe("Handle of the bridged Poppy service to remove"),
+  }), false, async (args) => {
+    const props = pick(args);
+    const removed = await hubFor(props).removePoppyRemote(props, String(args.handle));
+    await unlock(env, props, identity.cred).catch(() => undefined);
+    return removed;
+  });
+
   const only = () => pick(undefined);
   server.registerResource("me", "click://me", { description: "This connection's profile (single-click identities)", mimeType: "application/json" }, async (uri) => ({
     contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await resource(async () => { const props = only(); return hubFor(props).whoami(props); })) }],
@@ -447,6 +482,7 @@ async function ring(env: Env, clickId: string): Promise<void> {
 }
 
 export async function mcpResponse(request: Request, env: Env, ctx: ExecutionContext, identity: Identity): Promise<Response> {
+  const origin = new URL(request.url).origin;
   const hostname = new URL(request.url).hostname;
   const allowedHostnames = ["clickmcp.com", "localhost", "127.0.0.1", "::1"];
   if (hostname.endsWith(".workers.dev")) allowedHostnames.push(hostname);
@@ -455,7 +491,7 @@ export async function mcpResponse(request: Request, env: Env, ctx: ExecutionCont
   // (it does under vitest), which turned every modern request into a 500. The Server is what
   // the SDK uses in either case, so handing it over directly is the same thing, minus the check.
   const handler = createMcpHandler((context?: { era?: string }) => {
-    const built = buildServer(env, ctx, identity);
+    const built = buildServer(env, ctx, identity, origin);
     return context?.era === "modern" ? built.server : built;
   }, {
     allowedHostnames,

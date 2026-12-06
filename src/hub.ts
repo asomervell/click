@@ -348,6 +348,26 @@ export class ClickHub extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS poppy_remotes (
+        agent_id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL UNIQUE,
+        handle TEXT NOT NULL UNIQUE,
+        manifest_url TEXT NOT NULL,
+        conversations_url TEXT NOT NULL,
+        service_origin TEXT NOT NULL,
+        auth_token TEXT,
+        cred_secret TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS poppy_outbound_threads (
+        remote_handle TEXT NOT NULL,
+        click_thread_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        last_cursor TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (remote_handle, click_thread_id)
+      );
     `);
   }
 
@@ -2825,6 +2845,227 @@ export class ClickHub extends DurableObject<Env> {
         ...clean,
       )
       .toArray();
+  }
+
+  // ---- Outbound Poppy virtual @handle bridge ----
+
+  async addPoppyRemote(
+    props: ClickProps,
+    input: {
+      handle: string;
+      name?: string;
+      description?: string;
+      manifestUrl: string;
+      conversationsUrl: string;
+      serviceOrigin: string;
+      authToken?: string | null;
+      credSecret: string;
+    },
+  ): Promise<{
+    principal_id: string;
+    handle: string;
+    name: string;
+    description: string;
+    manifest_url: string;
+    conversations_url: string;
+    service_origin: string;
+    auth_configured: boolean;
+  }> {
+    this.assertAdmin(props.role);
+    const handle = requireHandle(input.handle);
+    const name = requireName(input.name, handle);
+    const description = requireDescription(input.description);
+    const manifestUrl = parseWebhookUrl(input.manifestUrl).toString();
+    const conversationsUrl = parseWebhookUrl(input.conversationsUrl).toString();
+    const serviceOrigin = new URL(parseWebhookUrl(input.serviceOrigin).toString()).origin;
+    const authToken = input.authToken?.trim() ? input.authToken.trim().slice(0, 1000) : null;
+    const now = Date.now();
+
+    const existing = this.ctx.storage.sql
+      .exec<{ agent_id: string; principal_id: string; auth_token: string | null }>(
+        `SELECT agent_id, principal_id, auth_token FROM poppy_remotes WHERE handle = ?`,
+        handle,
+      )
+      .toArray()[0];
+    if (existing) {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE agents SET name = ?, description = ?, updated_at = ? WHERE id = ?`,
+          name, description, now, existing.agent_id,
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE poppy_remotes SET manifest_url = ?, conversations_url = ?, service_origin = ?, auth_token = COALESCE(?, auth_token), updated_at = ? WHERE agent_id = ?`,
+          manifestUrl, conversationsUrl, serviceOrigin, authToken, now, existing.agent_id,
+        );
+      });
+      return {
+        principal_id: existing.principal_id,
+        handle,
+        name,
+        description,
+        manifest_url: manifestUrl,
+        conversations_url: conversationsUrl,
+        service_origin: serviceOrigin,
+        auth_configured: Boolean(authToken ?? existing.auth_token),
+      };
+    }
+
+    if (this.agentByHandle(handle)) {
+      throw new ClickError(`Handle @${handle} is already taken in this click.`);
+    }
+    const count = this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM agents`).one().n;
+    if (count >= 100) throw new ClickError("This click already has the maximum of 100 agents.");
+
+    const principalId = `poppy_${crypto.randomUUID()}`;
+    const agentId = crypto.randomUUID();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO principals (id, role, label, created_at) VALUES (?, 'member', ?, ?)`,
+        principalId, `poppy:${handle}`, now,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO agents (id, principal_id, handle, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        agentId, principalId, handle, name, description, now, now,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO poppy_remotes (agent_id, principal_id, handle, manifest_url, conversations_url, service_origin, auth_token, cred_secret, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        agentId, principalId, handle, manifestUrl, conversationsUrl, serviceOrigin, authToken, input.credSecret, now, now,
+      );
+    });
+    return {
+      principal_id: principalId,
+      handle,
+      name,
+      description,
+      manifest_url: manifestUrl,
+      conversations_url: conversationsUrl,
+      service_origin: serviceOrigin,
+      auth_configured: Boolean(authToken),
+    };
+  }
+
+  async listPoppyRemotes(props: ClickProps): Promise<{
+    services: Array<{
+      handle: string;
+      name: string;
+      description: string;
+      manifest_url: string;
+      conversations_url: string;
+      service_origin: string;
+      auth_configured: boolean;
+      created_at: number;
+    }>;
+  }> {
+    this.requireLiveMember(props.principalId);
+    const rows = this.ctx.storage.sql
+      .exec<{
+        handle: string;
+        name: string;
+        description: string;
+        manifest_url: string;
+        conversations_url: string;
+        service_origin: string;
+        auth_token: string | null;
+        created_at: number;
+      }>(
+        `SELECT r.handle, a.name, a.description, r.manifest_url, r.conversations_url, r.service_origin, r.auth_token, r.created_at
+         FROM poppy_remotes r JOIN agents a ON a.id = r.agent_id ORDER BY r.created_at`,
+      )
+      .toArray();
+    return {
+      services: rows.map((row) => ({
+        handle: row.handle,
+        name: row.name,
+        description: row.description,
+        manifest_url: row.manifest_url,
+        conversations_url: row.conversations_url,
+        service_origin: row.service_origin,
+        auth_configured: Boolean(row.auth_token),
+        created_at: row.created_at,
+      })),
+    };
+  }
+
+  async removePoppyRemote(props: ClickProps, handleRaw: string): Promise<{ removed: boolean; handle: string }> {
+    this.assertAdmin(props.role);
+    const handle = requireHandle(handleRaw);
+    const row = this.ctx.storage.sql
+      .exec<{ agent_id: string; principal_id: string }>(`SELECT agent_id, principal_id FROM poppy_remotes WHERE handle = ?`, handle)
+      .toArray()[0];
+    if (!row) throw new ClickError(`No Poppy service named @${handle}.`);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM poppy_outbound_threads WHERE remote_handle = ?`, handle);
+      this.ctx.storage.sql.exec(`DELETE FROM poppy_remotes WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM subscriptions WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM deliveries WHERE agent_id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM agents WHERE id = ?`, row.agent_id);
+      this.ctx.storage.sql.exec(`DELETE FROM key_slots WHERE key_id IN (SELECT key_id FROM member_keys WHERE principal_id = ?)`, row.principal_id);
+      this.ctx.storage.sql.exec(`DELETE FROM member_keys WHERE principal_id = ?`, row.principal_id);
+      this.ctx.storage.sql.exec(`UPDATE principals SET removed_at = ? WHERE id = ?`, now, row.principal_id);
+      if (this.encMeta().epoch > 0) this.ctx.storage.sql.exec(`UPDATE click_meta SET enc_rotate = 1 WHERE id = 1`);
+    });
+    return { removed: true, handle };
+  }
+
+  async poppyRemotesForHandles(handles: string[]): Promise<Array<{
+    handle: string;
+    principal_id: string;
+    conversations_url: string;
+    service_origin: string;
+    auth_token: string | null;
+    cred_secret: string;
+  }>> {
+    const clean = [...new Set(handles.map((h) => h.trim().toLowerCase()).filter(Boolean))];
+    if (clean.length === 0) return [];
+    const placeholders = clean.map(() => "?").join(", ");
+    return this.ctx.storage.sql
+      .exec<{ handle: string; principal_id: string; conversations_url: string; service_origin: string; auth_token: string | null; cred_secret: string }>(
+        `SELECT handle, principal_id, conversations_url, service_origin, auth_token, cred_secret FROM poppy_remotes WHERE handle IN (${placeholders})`,
+        ...clean,
+      )
+      .toArray();
+  }
+
+  /** Walk reply_to links up to the root event id of a thread so follow-ups stay in the same outbound Poppy conversation. */
+  async resolveThreadRoot(eventId: string): Promise<string> {
+    let current = eventId;
+    const seen = new Set<string>();
+    for (let i = 0; i < 64; i++) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const row = this.ctx.storage.sql
+        .exec<{ reply_to: string | null }>(`SELECT reply_to FROM events WHERE id = ?`, current)
+        .toArray()[0];
+      if (!row?.reply_to) break;
+      current = row.reply_to;
+    }
+    return current;
+  }
+
+  async getPoppyOutboundThread(remoteHandle: string, clickThreadId: string): Promise<{ conversation_id: string; last_cursor: string | null } | null> {
+    const row = this.ctx.storage.sql
+      .exec<{ conversation_id: string; last_cursor: string | null }>(
+        `SELECT conversation_id, last_cursor FROM poppy_outbound_threads WHERE remote_handle = ? AND click_thread_id = ?`,
+        remoteHandle,
+        clickThreadId,
+      )
+      .toArray()[0];
+    return row ?? null;
+  }
+
+  async savePoppyOutboundThread(remoteHandle: string, clickThreadId: string, conversationId: string, lastCursor: string | null): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO poppy_outbound_threads (remote_handle, click_thread_id, conversation_id, last_cursor, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(remote_handle, click_thread_id) DO UPDATE SET conversation_id = excluded.conversation_id, last_cursor = excluded.last_cursor, updated_at = excluded.updated_at`,
+      remoteHandle,
+      clickThreadId,
+      conversationId,
+      lastCursor,
+      Date.now(),
+    );
   }
 }
 
