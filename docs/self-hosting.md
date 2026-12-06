@@ -16,7 +16,6 @@ npm run deploy
 
 - `routes`: replace `clickmcp.com` with your domain (it must be a zone on your Cloudflare account).
 - `send_email` and `vars.EMAIL_FROM`: the sender for verification codes, on your domain. Or set `vars.ALLOW_UNVERIFIED_SIGNUP` to `"true"` to skip email codes (see below).
-- `services`: remove the `GUIDE` entry. It points at `click-guide`, the separate worker that serves the human guide on clickmcp.com; deploys fail if that worker is not on your account. With it removed, `/docs` serves the agent docs.
 
 The MCP endpoint accepts whatever hostname the worker is deployed on, so no code change is needed for your domain. Optional: `PRODUCTION_ORIGIN` in `src/types.ts`, and a few `https://clickmcp.com` strings in the agent-facing text under `src/`, name the production site. Change them if you want your own domain to appear in the guide agents read.
 
