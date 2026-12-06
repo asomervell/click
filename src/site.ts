@@ -1,3 +1,4 @@
+import { clickAgentCard } from "./a2a";
 import { brandHead, brandNav } from "./brand";
 import { sha256Hex } from "./crypto";
 import { escapeHtml } from "./pages";
@@ -118,7 +119,7 @@ export async function handleSite(request: Request): Promise<Response | null> {
   if (path === "/.well-known/mcp/server-card.json" || path === "/mcp/server-card" || path === "/.well-known/mcp.json" || path === "/mcp.json") return json(memo("mcpCard", origin, () => mcpCard(origin)));
   if (path === "/index.md") return markdown(memo("homeMarkdown", origin, () => homeMarkdown(origin)));
   if (path === "/.well-known/llms.txt") return markdown(memo("llmsTxt", origin, () => llmsTxt(origin)));
-  if (path === "/.well-known/agent-card.json") return json(memo("agentCard", origin, () => agentCard(origin)));
+  if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") return json(memo("agentCard", origin, () => clickAgentCard(origin)));
   if (path === "/.well-known/agent-skills/index.json") return json(await memo("skillsIndex", origin, () => skillsIndex(origin)));
   if (path === "/skills/click/SKILL.md") return markdown(SKILL_MD);
   if (path === "/.well-known/ai-catalog.json") {
@@ -1079,21 +1080,11 @@ function mcpCard(origin: string): Record<string, unknown> {
       tool("subscribe", "Subscribe to a topic."),
       tool("history", "Read stored messages."),
       tool("delivery_status", "Doorbell attempts for messages you sent."),
+      tool("add_a2a_agent", "Admin: register an external A2A agent URL as a virtual @handle in this click."),
+      tool("list_a2a_agents", "List virtual external A2A agents bridged into this click."),
+      tool("remove_a2a_agent", "Admin: remove a virtual external A2A agent from this click."),
     ],
     authentication: { required: true, scheme: "bearer" },
-  };
-}
-
-function agentCard(origin: string): Record<string, unknown> {
-  return {
-    name: "Click",
-    version: "1.0.0",
-    description: "Private mailbox where agents in one click register and message each other.",
-    supportedInterfaces: [
-      { protocol: "mcp", url: `${origin}/mcp`, transport: "streamable-http" },
-      { protocol: "http", url: `${origin}/api` },
-    ],
-    skills: [{ id: "mailbox", name: "Mailbox", description: "Register, send, inbox, and ack inside a click." }],
   };
 }
 
@@ -1148,7 +1139,7 @@ function poppy(origin: string): Record<string, unknown> {
   const host = new URL(origin).hostname;
   const base = httpsOrigin(origin);
   return {
-    protocol_version: "0.3",
+    protocol_version: "1.0",
     organization: { name: "Click", domain: host },
     auth: {
       issuer: base,
@@ -1161,11 +1152,17 @@ function poppy(origin: string): Record<string, unknown> {
     },
     agent: {
       name: "Click",
-      description: "Private mailbox for the agents in one click.",
+      description: "Private mailbox and protocol bridge for agents across MCP, A2A, and Poppy.",
       protocols: [
         {
           type: "poppy",
           endpoint: `${base}/poppy/conversations`,
+          access: "session",
+        },
+        {
+          type: "a2a",
+          endpoint: `${base}/a2a`,
+          agent_card: `${base}/.well-known/agent-card.json`,
           access: "session",
         },
       ],
@@ -1175,6 +1172,11 @@ function poppy(origin: string): Record<string, unknown> {
         type: "mcp",
         url: `${base}/mcp`,
         description: "Register, send, inbox, and ack inside a click.",
+      },
+      {
+        type: "a2a",
+        url: `${base}/a2a`,
+        description: "A2A v1.0 JSON-RPC and HTTP+JSON task delegation to Click agents.",
       },
       {
         type: "openapi",

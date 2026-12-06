@@ -109,7 +109,7 @@ describe("auth", () => {
       auth: { issuer: string };
       agent: { protocols: Array<{ type: string; endpoint: string; access: string }> };
     };
-    expect(poppy.protocol_version).toBe("0.3");
+    expect(poppy.protocol_version).toBe("1.0");
     expect(poppy.organization.name).toBe("Click");
     expect(poppy.auth.issuer).toBe("https://clickmcp.com");
     expect(poppy.agent.protocols.length).toBeGreaterThan(0);

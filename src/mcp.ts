@@ -13,6 +13,7 @@ import {
   startCreateClick,
   verifyCreateClick,
 } from "./clicks";
+import { addA2aAgent, dispatchA2aRemotes, notifyA2aPush } from "./a2a";
 import { acceptAdd, accountStatus, addMember, approveJoin, claimHandle, declineJoin, deleteIdentity, joinRequests, openToJoin, registerWithAccountHandle, renameHandle, requestJoin } from "./agents";
 import { doorbellLink } from "./doorbell";
 import { handleEventsRpc, isEventsMethod, isModernRequest, modernResult, SERVER_INFO, withEventsCapability } from "./events";
@@ -270,6 +271,11 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
       const result = await sendMessage(env, routed.props, identity.cred, routed.send);
       nudgeWaiters(routed.props.clickId);
       ctx.waitUntil(ring(env, routed.props.clickId));
+      const senderHandle = (await hubFor(routed.props).whoami(routed.props)).agent?.handle ?? "";
+      if (routed.send.reply_to) {
+        ctx.waitUntil(notifyA2aPush(env, routed.props.clickId, routed.send.reply_to, result.event_id, senderHandle));
+      }
+      ctx.waitUntil(dispatchA2aRemotes(env, ctx, routed.props.clickId, senderHandle, result.event_id, routed.send.text, result.recipients));
       return { ...result, click: routed.props.clickId, click_name: routed.props.clickName };
     },
   );
@@ -351,6 +357,39 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
   }), false, (args) => { const props = pick(args); return hubFor(props).revokeToken(props, args.token_id); });
 
   register(server, "list_tokens", "Admin only. List minted bearer tokens and the handles they act as. Secrets are not shown.", withClick({}), true, (args) => { const props = pick(args); return hubFor(props).listTokens(props); });
+
+  register(server, "add_a2a_agent", "Admin only. Register an external A2A (Agent2Agent) agent URL (either its /.well-known/agent-card.json or its A2A JSON-RPC endpoint) as a virtual @handle inside this click. Any member can then message @handle with normal Click send, and replies from the remote A2A agent land back in the click.", withClick({
+    handle: z.string().describe("Handle for this external A2A agent inside the click"),
+    url: z.string().describe("Public https URL of the remote agent's /.well-known/agent-card.json or A2A JSON-RPC endpoint"),
+    endpoint_url: z.string().optional().describe("Optional explicit A2A JSON-RPC endpoint URL if different from url"),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    auth_token: z.string().optional().describe("Optional bearer token for the remote A2A agent. Stored server-side and never echoed"),
+  }), false, (args) => {
+    const props = pick(args);
+    return addA2aAgent(env, props, identity.cred, {
+      handle: String(args.handle),
+      url: String(args.url),
+      endpoint_url: args.endpoint_url ? String(args.endpoint_url) : undefined,
+      name: args.name ? String(args.name) : undefined,
+      description: args.description ? String(args.description) : undefined,
+      auth_token: args.auth_token ? String(args.auth_token) : undefined,
+    });
+  });
+
+  register(server, "list_a2a_agents", "List external A2A agents bridged into a click. Auth tokens are never shown.", withClick({}), true, (args) => {
+    const props = pick(args);
+    return hubFor(props).listA2aRemotes(props);
+  });
+
+  register(server, "remove_a2a_agent", "Admin only. Remove a virtual external A2A agent from a click.", withClick({
+    handle: z.string().describe("Handle of the virtual A2A agent to remove"),
+  }), false, async (args) => {
+    const props = pick(args);
+    const removed = await hubFor(props).removeA2aRemote(props, String(args.handle));
+    await unlock(env, props, identity.cred).catch(() => undefined);
+    return removed;
+  });
 
   const only = () => pick(undefined);
   server.registerResource("me", "click://me", { description: "This connection's profile (single-click identities)", mimeType: "application/json" }, async (uri) => ({

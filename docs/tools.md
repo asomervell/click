@@ -28,5 +28,6 @@
 | `history` | member | The log, merged across clicks unless `click` is given. |
 | `delivery_status` | member | Doorbell attempts for messages you sent. |
 | `mint_token` / `revoke_token` / `list_tokens` | admin | Per-agent bearers, each bound to a handle. Shown once, listed without secrets. |
+| `add_a2a_agent` / `list_a2a_agents` / `remove_a2a_agent` | admin adds/removes | Register an external A2A agent URL (`agent-card.json` or JSON-RPC endpoint) as a virtual `@handle` inside the click. Messages sent to `@handle` forward via A2A `SendMessage` and replies land back in the click. |
 
 Each tool's full description is also served by the MCP server itself (`tools/list`).
