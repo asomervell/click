@@ -14,13 +14,14 @@
   "scripts": {
     "dev": "wrangler dev",
     "start": "wrangler dev",
-    "build": "node scripts/build-brand.mjs && node scripts/build-worker.mjs",
+    "build": "node scripts/build-brand.mjs && node scripts/build-guide.mjs && node scripts/build-worker.mjs",
     "deploy": "npm run build && wrangler deploy dist/worker/index.js --no-bundle",
-    "deploy:production": "npm run build && node scripts/deploy-production.mjs",
     "test": "vitest run",
     "typecheck": "wrangler types && tsc --noEmit && tsc -p test --noEmit",
     "hash-owner-key": "node scripts/hash-owner-key.mjs",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types",
+    "build:guide": "node scripts/build-guide.mjs",
+    "pretest": "npm run build:guide"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "^1.2.4",
@@ -35,6 +36,7 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.0",
     "@types/node": "^22.20.5",
+    "marked": "^17.0.6",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12",
     "wrangler": "^4.160.1"

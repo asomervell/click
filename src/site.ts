@@ -98,20 +98,20 @@ function memo<T>(name: string, origin: string, build: () => T): T {
 }
 
 /**
- * The human guide lives in its own worker (click-guide, built from the click-comms repo) and is
- * reached through the GUIDE service binding, which `npm run deploy:production` adds. It answers
- * /docs and /docs/* for people. The agent docs stay here: /docs.md, /docs/agents, and /docs for
- * clients that ask for markdown. A plain `npm run deploy` has no binding, so /docs is the agent
- * docs. The binding is optional in the types because it is absent from the default config.
+ * The human guide is built from docs/guide/*.md into static assets (public/docs.html and
+ * public/docs/<page>.html, by scripts/build-guide.mjs). Assets answer /docs/<page> before the
+ * worker runs. /docs itself runs the worker first so a client that asks for text/markdown still
+ * gets the agent docs. The agent docs stay at /docs/agents and /docs.md. If the guide was not
+ * built into the assets, /docs serves the agent docs.
  */
 export async function handleGuide(request: Request, env: Env): Promise<Response | null> {
-  const guide = (env as Env & { GUIDE?: Fetcher }).GUIDE;
-  if (!guide || (request.method !== "GET" && request.method !== "HEAD")) return null;
-  const path = new URL(request.url).pathname;
-  if (path !== "/docs" && !path.startsWith("/docs/")) return null;
-  if (path === "/docs/agents" || path.startsWith("/docs/agents/")) return null;
-  if (path === "/docs" && prefersMarkdown(request.headers.get("accept"))) return null;
-  return guide.fetch(request);
+  if (new URL(request.url).pathname !== "/docs" || (request.method !== "GET" && request.method !== "HEAD") || !env.ASSETS) return null;
+  if (prefersMarkdown(request.headers.get("accept"))) return null;
+  const asset = await env.ASSETS.fetch(request);
+  if (!asset.ok) return null;
+  const headers = new Headers(asset.headers);
+  headers.set("vary", "Accept");
+  return new Response(asset.body, { status: asset.status, headers });
 }
 
 export async function handleSite(request: Request): Promise<Response | null> {
