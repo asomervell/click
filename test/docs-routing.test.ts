@@ -1,6 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { mcpHostnames } from "../src/mcp";
+import { handleGuide } from "../src/site";
 import { callTool, createClick, initialize } from "./helpers";
 
 const ORIGIN = "https://clickmcp.com";
@@ -26,6 +27,11 @@ describe("/docs routing", () => {
     const negotiated = await SELF.fetch(`${ORIGIN}/docs`, { headers: { accept: "text/markdown" } });
     expect(negotiated.headers.get("x-test-guide")).toBeNull();
     expect(await negotiated.text()).toContain("## Quickstart");
+  });
+
+  it("falls back to the agent docs when the GUIDE binding is absent", async () => {
+    const request = new Request("https://clickmcp.com/docs", { headers: { accept: "text/html" } });
+    expect(await handleGuide(request, {} as Env)).toBeNull();
   });
 
   it("lists both docs pages in the sitemap", async () => {

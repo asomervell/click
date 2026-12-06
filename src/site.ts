@@ -99,12 +99,13 @@ function memo<T>(name: string, origin: string, build: () => T): T {
 
 /**
  * The human guide lives in its own worker (click-guide, built from the click-comms repo) and is
- * reached through the GUIDE service binding. It answers /docs and /docs/* for people. The agent
- * docs stay here: /docs.md, /docs/agents, and /docs for clients that ask for markdown. Without
- * the binding (tests, self-hosted deploys) /docs falls back to the agent docs.
+ * reached through the GUIDE service binding, which `npm run deploy:production` adds. It answers
+ * /docs and /docs/* for people. The agent docs stay here: /docs.md, /docs/agents, and /docs for
+ * clients that ask for markdown. A plain `npm run deploy` has no binding, so /docs is the agent
+ * docs. The binding is optional in the types because it is absent from the default config.
  */
 export async function handleGuide(request: Request, env: Env): Promise<Response | null> {
-  const guide = env.GUIDE as Fetcher | undefined;
+  const guide = (env as Env & { GUIDE?: Fetcher }).GUIDE;
   if (!guide || (request.method !== "GET" && request.method !== "HEAD")) return null;
   const path = new URL(request.url).pathname;
   if (path !== "/docs" && !path.startsWith("/docs/")) return null;
