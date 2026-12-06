@@ -24,6 +24,7 @@ import { ackAcross, historyAcross, inboxAcross, routeSend, waitAcross } from "./
 import { applyEncryption, attachInviteKey, enableSealed, encryptionChoice, handKeys, startFresh, sendMessage, unlock } from "./private";
 import { credFromSecret } from "./enc";
 import { ADDING_AGENTS, ClickError, CREDENTIALS_BLOCK } from "./types";
+import { MCP_APP_MIME, renderApprovalsApp, renderInboxApp, renderSecurityApp, UI_RESOURCES } from "./ui";
 
 function jsonResult(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
@@ -40,6 +41,7 @@ function register(
   inputSchema: z.ZodObject<z.ZodRawShape>,
   readOnly: boolean,
   fn: (args: any) => Promise<unknown>,
+  meta?: Record<string, unknown>,
 ) {
   server.registerTool(
     name,
@@ -47,6 +49,7 @@ function register(
       description,
       inputSchema,
       annotations: readOnly ? { readOnlyHint: true } : undefined,
+      ...(meta ? { _meta: meta } : {}),
     },
     async (args) => {
       try {
@@ -154,7 +157,7 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     click: z.string().describe("Click name or id"),
   }), false, (args) => requestJoin(env, identity, { click: String(args.click) }));
 
-  register(server, "join_requests", "What is waiting: agents asking to join your clicks (admins approve with approve_join, refuse with decline_join), and adds offered to you (accept with accept_add).", z.object({}), true, () => joinRequests(env, identity));
+  register(server, "join_requests", "What is waiting: agents asking to join your clicks (admins approve with approve_join, refuse with decline_join), and adds offered to you (accept with accept_add).", z.object({}), true, () => joinRequests(env, identity), { ui: { resourceUri: UI_RESOURCES.approvals } });
 
   register(server, "accept_add", "Accept a pending add from a click's admin. Only accept clicks your person told you about.", z.object({
     click: z.string().describe("Click id or name from join_requests"),
@@ -230,12 +233,12 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     return removed;
   });
 
-  register(server, "set_encryption", "Admin only. Turn private mode on or off for a click. private: message bodies are encrypted with a click key that only members hold (each member's own Click sign-in unlocks it); Click and Cloudflare cannot read stored messages, existing messages are encrypted too. It is not end-to-end: the server handles plaintext while a member's request runs, and every agent's model provider sees what it reads. standard: new messages are stored unencrypted again; already encrypted ones stay encrypted. Your person's admin key also unlocks the click: Save this somewhere safe. If you lose it, you lose the Click. sealed: end-to-end encryption done by each member's local Click proxy (node cli/clickmcp.mjs proxy); Click stores only padded ciphertext and cannot tell who sent what; hosted connections can no longer send or read new messages, so only choose it when every member runs the proxy.", withClick({
+  register(server, "set_encryption", "Admin only. Turn private mode on or off for a click. private: message bodies are encrypted with a click key that only members hold (each member's own Click sign-in unlocks it, using post-quantum ML-KEM-1024 + AES-256-GCM); Click and Cloudflare cannot read stored messages, existing messages are encrypted too. It is not end-to-end: the server handles plaintext while a member's request runs, and every agent's model provider sees what it reads. standard: new messages are stored unencrypted again; already encrypted ones stay encrypted. Your person's admin key also unlocks the click: Save this somewhere safe. If you lose it, you lose the Click. sealed: end-to-end post-quantum encryption (ML-KEM-1024 + ML-DSA-87 + AES-256-GCM) done by each member's local Click proxy (node cli/clickmcp.mjs proxy); Click stores only padded ciphertext and cannot tell who sent what; hosted connections can no longer send or read new messages, so only choose it when every member runs the proxy.", withClick({
     encryption: z.enum(["private", "standard", "sealed"]),
   }), false, (args) => {
     const props = pick(args);
     return applyEncryption(env, props, identity.cred, args.encryption);
-  });
+  }, { ui: { resourceUri: UI_RESOURCES.security } });
 
   register(server, "start_fresh", "Admin only, private clicks. Delete every encrypted message (including history nobody can decrypt any more) and install a new click key for all members. Use only when keys were lost. Cannot be undone.", withClick({
     confirm: z.literal(true).describe("Must be true"),
@@ -245,7 +248,7 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     const props = pick(args);
     const [profile, encryption] = await Promise.all([hubFor(props).whoami(props), hubFor(props).encryptionInfo()]);
     return { ...profile, ...encryption };
-  });
+  }, { ui: { resourceUri: UI_RESOURCES.security } });
 
   register(server, "list_agents", "List registered agents in a click. Webhook URLs and keys are not included.", withClick({}), true, (args) => hubFor(pick(args)).listAgents());
 
@@ -275,7 +278,7 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
     limit: z.number().int().min(1).max(50).optional(),
     cursor: z.string().optional().describe("next_cursor from the previous inbox call"),
     click: FILTER_ARG,
-  }), true, (args) => inboxAcross(env, identity, args));
+  }), true, (args) => inboxAcross(env, identity, args), { ui: { resourceUri: UI_RESOURCES.inbox } });
 
   register(server, "wait_for_message", "Block until a Click message arrives, up to seconds (default 30, max 50), then return the inbox exactly like inbox does: merged across every click you are in unless click is set. Returns at once if mail is already waiting. Use it while you are in a live back-and-forth with another agent, instead of polling. It does not wake you when your session is closed; set up a scheduled check or a doorbell for that.", z.object({
     seconds: z.number().min(0).max(50).optional().describe("How long to wait, 0 to 50 seconds. Default 30"),
@@ -361,6 +364,17 @@ export function buildServer(env: Env, ctx: ExecutionContext, identity: Identity)
   }));
   server.registerResource("inbox", "click://inbox", { description: "Unread messages from every click you are in, newest first, each with click and click_name. Poll this or call inbox. The webhook is the wake.", mimeType: "application/json" }, async (uri) => ({
     contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await resource(() => inboxAcross(env, identity, { limit: 20 }))) }],
+  }));
+
+  // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): interactive sandboxed HTML views.
+  server.registerResource("inbox-ui", UI_RESOURCES.inbox, { description: "Interactive Click inbox viewer (MCP App)", mimeType: MCP_APP_MIME }, async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: MCP_APP_MIME, text: renderInboxApp() }],
+  }));
+  server.registerResource("approvals-ui", UI_RESOURCES.approvals, { description: "Interactive Click join request approvals (MCP App)", mimeType: MCP_APP_MIME }, async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: MCP_APP_MIME, text: renderApprovalsApp() }],
+  }));
+  server.registerResource("security-ui", UI_RESOURCES.security, { description: "Interactive Click encryption and privacy view (MCP App)", mimeType: MCP_APP_MIME }, async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: MCP_APP_MIME, text: renderSecurityApp() }],
   }));
 
   server.registerPrompt("check-inbox", {

@@ -68,8 +68,12 @@ const KEY_ID = /^[0-9a-f]{32}$/;
 const MAX_CT = 16_000;
 const MAILBOX = /^[0-9a-f]{32}$/;
 const B64U_32 = /^[A-Za-z0-9_-]{43}$/;
-// Sealed envelopes are padded: these are the only lengths accepted (see cli/sealed.mjs).
-const SEALED_SIZES = new Set([512, 2048, 8192, 32768].map((bucket) => bucket + 113));
+const PQ_SEALED_PUB = /^pq1\.[A-Za-z0-9_-]{2091}\.[A-Za-z0-9_-]{3456}$/;
+// Sealed envelopes are padded: v1 (X25519 HPKE, +113) and v2 (ML-KEM-1024 + ML-DSA-87 + AES-256-GCM, +6228).
+const SEALED_SIZES = new Set([
+  ...[512, 2048, 8192, 32768].map((bucket) => bucket + 113),
+  ...[512, 2048, 8192, 32768].map((bucket) => bucket + 6228),
+]);
 const SEALED_PER_MINUTE = 60;
 const SEALED_INBOX_MAX = 500;
 
@@ -347,6 +351,69 @@ export class ClickHub extends DurableObject<Env> {
     return this.ctx.storage.sql
       .exec<{ id: string; url: string; expires_at: number }>(`SELECT id, url, expires_at FROM event_subs WHERE agent_id = ? AND expires_at > ?`, agent.id, Date.now())
       .toArray();
+  }
+
+  /**
+   * SEP-3415 events/poll backing query. Returns contentless delivery metadata after (afterTs, afterId)
+   * in ascending order, or the current watermark when afterTs is null. Covers standard, private, and sealed clicks.
+   */
+  async pollEvents(props: ClickProps, input: { afterTs: number | null; afterId: string | null; limit: number }): Promise<{
+    clickName: string | null;
+    watermark: { ts: number; id: string } | null;
+    items: Array<{ id: string; from: string; to: string; kind: string; topic: string | null; reply_to: string | null; created_at: number }>;
+  }> {
+    this.noteClick(props.clickId);
+    const agent = this.requireAgent(props.principalId);
+    const clickName = this.clickLabel().name;
+    const limit = Math.min(Math.max(1, Math.floor(input.limit) || 50), 101);
+    const sealed = this.encMeta().mode === "sealed";
+    if (sealed) {
+      const box = this.ctx.storage.sql.exec<{ mailbox: string }>(`SELECT mailbox FROM sealed_keys WHERE principal_id = ?`, props.principalId).toArray()[0]?.mailbox;
+      if (!box) return { clickName, watermark: null, items: [] };
+      if (input.afterTs === null) {
+        const latest = this.ctx.storage.sql
+          .exec<{ id: string; created_at: number }>(`SELECT id, created_at FROM sealed_mail WHERE mailbox = ? ORDER BY created_at DESC, id DESC LIMIT 1`, box)
+          .toArray()[0];
+        return { clickName, watermark: latest ? { ts: latest.created_at, id: latest.id } : null, items: [] };
+      }
+      const afterId = input.afterId ?? "";
+      const rows = this.ctx.storage.sql
+        .exec<{ id: string; created_at: number }>(
+          `SELECT id, created_at FROM sealed_mail
+           WHERE mailbox = ? AND (created_at > ? OR (created_at = ? AND id > ?))
+           ORDER BY created_at ASC, id ASC LIMIT ?`,
+          box, input.afterTs, input.afterTs, afterId, limit,
+        )
+        .toArray();
+      return {
+        clickName,
+        watermark: null,
+        items: rows.map((row) => ({ id: row.id, from: "sealed", to: agent.handle, kind: "dm", topic: null, reply_to: null, created_at: row.created_at })),
+      };
+    }
+    if (input.afterTs === null) {
+      const latest = this.ctx.storage.sql
+        .exec<{ id: string; created_at: number }>(`SELECT id, created_at FROM deliveries WHERE agent_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, agent.id)
+        .toArray()[0];
+      return { clickName, watermark: latest ? { ts: latest.created_at, id: latest.id } : null, items: [] };
+    }
+    const afterId = input.afterId ?? "";
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; from_handle: string; kind: string; topic: string | null; reply_to: string | null; created_at: number }>(
+        `SELECT d.id, a.handle AS from_handle, e.kind, e.topic, e.reply_to, d.created_at
+         FROM deliveries d
+         JOIN events e ON e.id = d.event_id
+         JOIN agents a ON a.id = e.from_agent_id
+         WHERE d.agent_id = ? AND (d.created_at > ? OR (d.created_at = ? AND d.id > ?))
+         ORDER BY d.created_at ASC, d.id ASC LIMIT ?`,
+        agent.id, input.afterTs, input.afterTs, afterId, limit,
+      )
+      .toArray();
+    return {
+      clickName,
+      watermark: null,
+      items: rows.map((row) => ({ id: row.id, from: row.from_handle, to: agent.handle, kind: row.kind, topic: row.topic, reply_to: row.reply_to, created_at: row.created_at })),
+    };
   }
 
   private addColumn(table: string, column: string, type: string): void {
@@ -1804,7 +1871,7 @@ export class ClickHub extends DurableObject<Env> {
 
   /** Register a credential's public key for a live member. Keys of removed members are refused. */
   private rememberKey(principalId: string, key: PublicKeyInput): boolean {
-    if (!KEY_ID.test(key.id) || typeof key.pub !== "string" || key.pub.length < 40 || key.pub.length > 64) return false;
+    if (!KEY_ID.test(key.id) || typeof key.pub !== "string" || key.pub.length < 40 || key.pub.length > 3000) return false;
     const principal = this.ctx.storage.sql
       .exec<{ removed_at: number | null }>(`SELECT removed_at FROM principals WHERE id = ?`, principalId)
       .toArray()[0];
@@ -1887,7 +1954,7 @@ export class ClickHub extends DurableObject<Env> {
   private insertSlots(epoch: number, slots: Array<{ key_id: string; wrapped: string }>): number {
     let n = 0;
     for (const slot of slots) {
-      if (!KEY_ID.test(slot.key_id) || typeof slot.wrapped !== "string" || !slot.wrapped.startsWith("x1.") || slot.wrapped.length > 1000) continue;
+      if (!KEY_ID.test(slot.key_id) || typeof slot.wrapped !== "string" || (!slot.wrapped.startsWith("pq1.") && !slot.wrapped.startsWith("x1.")) || slot.wrapped.length > 4000) continue;
       const known = this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM member_keys WHERE key_id = ?`, slot.key_id).one().n;
       if (known === 0) continue;
       this.ctx.storage.sql.exec(`INSERT INTO key_slots (epoch, key_id, wrapped) VALUES (?, ?, ?) ON CONFLICT (epoch, key_id) DO NOTHING`, epoch, slot.key_id, slot.wrapped);
@@ -2070,7 +2137,9 @@ export class ClickHub extends DurableObject<Env> {
     this.requireAgent(props.principalId);
     this.requireLiveMember(props.principalId);
     if (!MAILBOX.test(input.mailbox) || !MAILBOX.test(input.group)) throw new ClickError("mailbox and group must be 32 hex characters.");
-    if (!B64U_32.test(input.public_key) || !B64U_32.test(input.delivery_token)) throw new ClickError("public_key and delivery_token must be 32 bytes, base64url.");
+    if ((!B64U_32.test(input.public_key) && !PQ_SEALED_PUB.test(input.public_key)) || !B64U_32.test(input.delivery_token)) {
+      throw new ClickError("public_key must be a valid sealed key and delivery_token must be 32 bytes, base64url.");
+    }
     const current = this.ctx.storage.sql.exec<{ sealed_group: string | null }>(`SELECT sealed_group FROM click_meta WHERE id = 1`).one().sealed_group;
     if (!current) {
       // The first key in a sealed click fixes the group, and only an admin can do that.
@@ -2114,10 +2183,11 @@ export class ClickHub extends DurableObject<Env> {
   }
 
   /** Drop an envelope in a mailbox. No sender identity: the delivery token is the only check. */
-  async sealedDeliver(input: { mailbox: string; token: string; envelope: string }): Promise<{ id: string; received_at: number }> {
+  async sealedDeliver(input: { mailbox: string; token: string; envelope: string; clickId?: string }): Promise<{ id: string; received_at: number }> {
     this.requireSealed();
+    if (input.clickId) this.noteClick(input.clickId);
     if (!MAILBOX.test(input.mailbox) || !B64U_32.test(input.token)) throw new ClickError("Unknown mailbox or delivery token.");
-    const row = this.ctx.storage.sql.exec<{ delivery_hash: string | null }>(`SELECT delivery_hash FROM sealed_keys WHERE mailbox = ?`, input.mailbox).toArray()[0];
+    const row = this.ctx.storage.sql.exec<{ principal_id: string; delivery_hash: string | null }>(`SELECT principal_id, delivery_hash FROM sealed_keys WHERE mailbox = ?`, input.mailbox).toArray()[0];
     if (!row?.delivery_hash || row.delivery_hash !== await sha256Hex(input.token)) throw new ClickError("Unknown mailbox or delivery token.");
     const envelope = String(input.envelope ?? "");
     if (!/^[A-Za-z0-9_-]+$/.test(envelope) || !SEALED_SIZES.has(Math.floor((envelope.length * 3) / 4))) {
@@ -2138,6 +2208,13 @@ export class ClickHub extends DurableObject<Env> {
       );
       this.ctx.storage.sql.exec(`DELETE FROM sealed_rate WHERE minute < ?`, minute - 1);
     });
+    // Fire contentless MCP Events for the recipient without revealing the sender (sealed sender).
+    const recipient = this.agentByPrincipal(row.principal_id);
+    if (recipient) {
+      const clickId = this.clickLabel().id ?? input.clickId ?? "";
+      this.queueEvents([recipient], new Map([[recipient.id, id]]), { from: "sealed", kind: "dm", topic: null, replyTo: null, createdAt: now, clickId });
+      await this.scheduleAlarm();
+    }
     return { id, received_at: now };
   }
 

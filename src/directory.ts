@@ -317,7 +317,7 @@ export class ClickDirectory extends DurableObject<Env> {
    * the account to a private click can hand it the click key at once. The newest few are kept.
    */
   async rememberAccountKey(accountId: string, key: { id: string; pub: string }): Promise<void> {
-    if (!/^[0-9a-f]{32}$/.test(key.id) || key.pub.length > 64) return;
+    if (!/^[0-9a-f]{32}$/.test(key.id) || key.pub.length > 3000) return;
     this.ctx.storage.sql.exec(
       `INSERT INTO account_keys (account_id, key_id, public_key, seen_at) VALUES (?, ?, ?, ?)
        ON CONFLICT (account_id, key_id) DO UPDATE SET seen_at = excluded.seen_at`,

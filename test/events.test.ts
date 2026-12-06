@@ -55,11 +55,14 @@ describe("MCP Events", () => {
   it("advertises events and lists message.received", async () => {
     const { grace } = await pair();
     const init = await mcpCall(LOCAL, grace, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
-    expect((init.result as { capabilities: Record<string, unknown> }).capabilities.events).toEqual({});
+    const caps = (init.result as { capabilities: { events?: unknown; extensions?: Record<string, unknown> } }).capabilities;
+    expect(caps.events).toEqual({});
+    expect(caps.extensions?.["io.modelcontextprotocol/events"]).toEqual({ listChanged: false });
+    expect(caps.extensions?.["io.modelcontextprotocol/ui"]).toEqual({ mimeTypes: ["text/html;profile=mcp-app"] });
     const list = await mcpCall(LOCAL, grace, "events/list", {});
     const events = (list.result as { events: Array<{ name: string; delivery: string[] }> }).events;
     expect(events.map((event) => event.name)).toEqual(["message.received"]);
-    expect(events[0]!.delivery).toEqual(["webhook"]);
+    expect(events[0]!.delivery).toEqual(["webhook", "poll"]);
   });
 
   it("verifies the callback, delivers signed events, and unsubscribes", async () => {

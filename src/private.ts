@@ -76,29 +76,42 @@ async function ringFrom(clickId: string, state: KeyState, cred: CredKey): Promis
 export async function unlock(env: Env, props: ClickProps, cred: CredKey | undefined | null): Promise<{ state: KeyState | null; ring: Keyring | null }> {
   if (!cred) return { state: null, ring: null };
   const hub = getHub(env, props.clickId);
-  const state = await hub.keyState(props, publicKeyOf(cred));
+  let state = await hub.keyState(props, publicKeyOf(cred));
   let ring = await ringFrom(props.clickId, state, cred).catch(() => null);
+  let actingKeyId = cred.id;
+  // Seamless migration for pre-PQ clicks: if this credential only has a legacy X25519 slot,
+  // unwrap with the legacy key and immediately install a post-quantum ML-KEM-1024 slot.
+  if (!ring && cred.legacy && state.epoch > 0) {
+    const legacyState = await hub.keyState(props, { id: cred.legacy.id, pub: cred.legacy.pub, kind: cred.kind });
+    const legacyRing = await ringFrom(props.clickId, legacyState, cred).catch(() => null);
+    if (legacyRing) {
+      await hub.shareKeys(props, { key_id: cred.legacy.id, epoch: legacyRing.epoch, slots: [{ key_id: cred.id, wrapped: await wrapToPub(legacyRing.current, cred.pub) }] });
+      state = await hub.keyState(props, publicKeyOf(cred));
+      ring = legacyRing;
+      actingKeyId = state.slot ? cred.id : cred.legacy.id;
+    }
+  }
   if (!ring) return { state, ring: null };
   if (state.rotate) {
-    ring = await rotate(env, props, cred, ring, state.keys);
+    ring = await rotate(env, props, actingKeyId, ring, state.keys);
   } else {
     const missing = state.keys.filter((key) => !key.slotted);
     if (missing.length > 0) {
       const slots = await Promise.all(missing.map(async (key) => ({ key_id: key.key_id, wrapped: await wrapToPub(ring!.current, key.public_key) })));
-      await hub.shareKeys(props, { key_id: cred.id, epoch: ring.epoch, slots });
+      await hub.shareKeys(props, { key_id: actingKeyId, epoch: ring.epoch, slots });
     }
   }
-  if (state.mode === "private" && state.plaintext > 0) await migrateBatch(env, props, cred, ring, MIGRATE_BATCH);
+  if (state.mode === "private" && state.plaintext > 0) await migrateBatch(env, props, actingKeyId, ring, MIGRATE_BATCH);
   return { state, ring };
 }
 
-async function rotate(env: Env, props: ClickProps, cred: CredKey, ring: Keyring, keys: KeyState["keys"]): Promise<Keyring> {
+async function rotate(env: Env, props: ClickProps, actingKeyId: string, ring: Keyring, keys: KeyState["keys"]): Promise<Keyring> {
   const next = randomBytes(32);
   const epoch = ring.epoch + 1;
   const chain = await Promise.all([...ring.byEpoch.entries()].map(async ([old, key]) => ({ epoch: old, wrapped: await seal(next, key, chainAad(props.clickId, old)) })));
   const slots = await Promise.all(keys.map(async (key) => ({ key_id: key.key_id, wrapped: await wrapToPub(next, key.public_key) })));
   try {
-    await getHub(env, props.clickId).newEpoch(props, { key_id: cred.id, epoch, slots, chain });
+    await getHub(env, props.clickId).newEpoch(props, { key_id: actingKeyId, epoch, slots, chain });
   } catch {
     return ring; // Someone else rotated first; the old ring still reads everything up to now.
   }
@@ -107,12 +120,12 @@ async function rotate(env: Env, props: ClickProps, cred: CredKey, ring: Keyring,
   return { epoch, current: next, byEpoch };
 }
 
-async function migrateBatch(env: Env, props: ClickProps, cred: CredKey, ring: Keyring, limit: number): Promise<number> {
+async function migrateBatch(env: Env, props: ClickProps, actingKeyId: string, ring: Keyring, limit: number): Promise<number> {
   const hub = getHub(env, props.clickId);
   const rows = await hub.plaintextBatch(props, limit);
   if (rows.length === 0) return 0;
   const sealed = await Promise.all(rows.map(async (row) => ({ id: row.id, ct: await sealText(ring.current, row.text, messageAad(props.clickId, row.id, row.created_at)) })));
-  const { replaced } = await hub.replaceWithCiphertext(props, { key_id: cred.id, epoch: ring.epoch, rows: sealed });
+  const { replaced } = await hub.replaceWithCiphertext(props, { key_id: actingKeyId, epoch: ring.epoch, rows: sealed });
   return replaced;
 }
 
