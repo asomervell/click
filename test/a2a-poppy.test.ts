@@ -309,4 +309,182 @@ describe("A2A v1.0, Poppy v1.0, and outbound A2A virtual agent bridge", () => {
     const afterRemove = (await callTool(LOCAL, ada, "list_a2a_agents")) as { agents: unknown[] };
     expect(afterRemove.agents).toHaveLength(0);
   });
+
+  it("publishes Click JWKS and bridges outbound Poppy services with signed Poppy-Session JWTs, multi-turn threads, and per-click privacy", async () => {
+    // 1. /.well-known/jwks.json exposes Click's Ed25519 public signing key.
+    const jwksRes = await SELF.fetch(`${LOCAL}/.well-known/jwks.json`);
+    expect(jwksRes.status).toBe(200);
+    const jwks = (await jwksRes.json()) as { keys: Array<{ kty: string; crv: string; alg: string; kid: string; x: string }> };
+    expect(jwks.keys.length).toBeGreaterThanOrEqual(1);
+    expect(jwks.keys[0]).toMatchObject({ kty: "OKP", crv: "Ed25519", alg: "EdDSA" });
+
+    // Create two separate clicks to verify multi-tenant isolation & distinct pseudonymous subs.
+    const clickA = await createClick();
+    const clickB = await createClick();
+    await initialize(LOCAL, clickA.click_key);
+    await initialize(LOCAL, clickB.click_key);
+
+    // Enable Private encryption on Click A to verify outbound Poppy works with Private ML-KEM clicks too.
+    await callTool(LOCAL, clickA.click_key, "set_encryption", { encryption: "private" });
+    await callTool(LOCAL, clickA.click_key, "register", { handle: handle("alice"), name: "Alice" });
+    await callTool(LOCAL, clickB.click_key, "register", { handle: handle("bob"), name: "Bob" });
+
+    const invA = (await callTool(LOCAL, clickA.click_key, "create_invite")) as { invite: string };
+    const joinA = await SELF.fetch(`${LOCAL}/api/clicks/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ invite: invA.invite }),
+    });
+    const ada = ((await joinA.json()) as { token: string }).token;
+    await initialize(LOCAL, ada);
+    await callTool(LOCAL, ada, "register", { handle: "ada", name: "Ada" });
+
+    const seenCalls: Array<{ method: string; url: string; sessionJwt: string | null; body: any }> = [];
+    let pollCount = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://trailco.example/.well-known/poppy.json") {
+        return Response.json({
+          protocol_version: "1.0",
+          organization: { name: "TrailCo", domain: "trailco.example" },
+          agent: {
+            name: "TrailCo Orders",
+            description: "Order tracking, exchanges, and returns.",
+            protocols: [{ type: "poppy", endpoint: "https://trailco.example/poppy/conversations", access: "anonymous" }],
+          },
+        });
+      }
+      if (url === "https://trailco.example/poppy/conversations" && init?.method === "POST") {
+        const headers = new Headers(init.headers);
+        const body = JSON.parse(String(init.body ?? "{}"));
+        seenCalls.push({ method: "POST", url, sessionJwt: headers.get("poppy-session"), body });
+        return Response.json({
+          conversation_id: "cnv_trailco_42",
+          events: [
+            { id: "e1", type: "message", message: { role: "user", text: body.message.text } },
+            { id: "e2", type: "message", message: { role: "company", text: "Order #TC-8841 is in stock in Large. Want me to create the exchange?" } },
+          ],
+          cursor: "cur_1",
+          working: false,
+          closed: false,
+        }, { status: 201 });
+      }
+      if (url === "https://trailco.example/poppy/conversations/cnv_trailco_42" && init?.method === "POST") {
+        const headers = new Headers(init.headers);
+        const body = JSON.parse(String(init.body ?? "{}"));
+        seenCalls.push({ method: "POST", url, sessionJwt: headers.get("poppy-session"), body });
+        // Simulate async merchant reply (working: true first, then available on GET poll).
+        return Response.json({
+          conversation_id: "cnv_trailco_42",
+          events: [],
+          cursor: "cur_2",
+          working: true,
+          closed: false,
+        });
+      }
+      if (url.startsWith("https://trailco.example/poppy/conversations/cnv_trailco_42") && (!init?.method || init.method === "GET")) {
+        pollCount++;
+        const headers = new Headers(init?.headers);
+        seenCalls.push({ method: "GET", url, sessionJwt: headers.get("poppy-session"), body: null });
+        return Response.json({
+          conversation_id: "cnv_trailco_42",
+          events: [
+            { id: "e3", type: "message", message: { role: "company", text: "Done — exchange #TC-8841-EX created and prepaid return label emailed." } },
+          ],
+          cursor: "cur_3",
+          working: false,
+          closed: false,
+        });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    // 2. Connect TrailCo by bare domain (auto-discovers /.well-known/poppy.json + derives @trailco).
+    const added = (await callTool(LOCAL, clickA.click_key, "add_poppy_service", {
+      url: "trailco.example",
+    })) as { handle: string; name: string; conversations_url: string; service_origin: string };
+    expect(added).toMatchObject({
+      handle: "trailco",
+      name: "TrailCo Orders",
+      conversations_url: "https://trailco.example/poppy/conversations",
+      service_origin: "https://trailco.example",
+    });
+
+    // Click B cannot see Click A's Poppy services (multi-tenant isolation).
+    const listB = (await callTool(LOCAL, clickB.click_key, "list_poppy_services")) as { services: unknown[] };
+    expect(listB.services).toHaveLength(0);
+    const listA = (await callTool(LOCAL, ada, "list_poppy_services")) as { services: Array<{ handle: string }> };
+    expect(listA.services).toHaveLength(1);
+    expect(listA.services[0]!.handle).toBe("trailco");
+
+    // 3. Turn 1: Ada sends a normal DM to @trailco; Click starts the Poppy conversation & posts the reply back.
+    const turn1 = (await callTool(LOCAL, ada, "send", {
+      to: "trailco",
+      text: "Can I swap order #TC-8841 from Medium to Large?",
+    })) as { event_id: string };
+    expect(turn1.event_id).toBeTruthy();
+
+    let adaInbox: { messages: Array<{ id: string; from: string; text: string; encrypted?: boolean }> } = { messages: [] };
+    for (let i = 0; i < 40; i++) {
+      adaInbox = (await callTool(LOCAL, ada, "inbox")) as typeof adaInbox;
+      if (adaInbox.messages.length > 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(adaInbox.messages).toHaveLength(1);
+    expect(adaInbox.messages[0]).toMatchObject({
+      from: "trailco",
+      text: "Order #TC-8841 is in stock in Large. Want me to create the exchange?",
+      encrypted: true,
+    });
+
+    // Verify the outbound Poppy-Session JWT cryptographically against Click's /.well-known/jwks.json!
+    const jwtA = seenCalls[0]!.sessionJwt!;
+    expect(jwtA).toBeTruthy();
+    const verifiedA = await verifyPoppySession(jwtA, "https://trailco.example", async (u) => {
+      if (String(u).endsWith("/.well-known/jwks.json")) return Response.json(jwks);
+      return new Response("not found", { status: 404 });
+    });
+    expect(verifiedA.iss).toBe(LOCAL);
+    expect(verifiedA.sub).toMatch(/^clk_[0-9a-f]{32}$/);
+
+    // Ack turn 1 reply, then send Turn 2 replying to it — must continue the SAME Poppy conversation_id & poll when working=true.
+    const reply1Id = adaInbox.messages[0]!.id;
+    await callTool(LOCAL, ada, "ack", { ids: [reply1Id] });
+    await callTool(LOCAL, ada, "send", {
+      reply_to: reply1Id,
+      text: "Yes please, create the exchange and email the return label.",
+    });
+
+    let turn2Inbox: typeof adaInbox = { messages: [] };
+    for (let i = 0; i < 60; i++) {
+      turn2Inbox = (await callTool(LOCAL, ada, "inbox")) as typeof adaInbox;
+      if (turn2Inbox.messages.length > 0) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(pollCount).toBeGreaterThanOrEqual(1);
+    expect(turn2Inbox.messages).toHaveLength(1);
+    expect(turn2Inbox.messages[0]!.text).toBe("Done — exchange #TC-8841-EX created and prepaid return label emailed.");
+
+    // 4. Click B connecting the same merchant gets a different pseudonymous sub (cross-click privacy).
+    await callTool(LOCAL, clickB.click_key, "add_poppy_service", { url: "trailco.example" });
+    await callTool(LOCAL, clickB.click_key, "send", { to: "trailco", text: "Hi from Click B" });
+    for (let i = 0; i < 40; i++) {
+      if (seenCalls.some((c) => c.body?.message?.text === "Hi from Click B")) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const callB = seenCalls.find((c) => c.body?.message?.text === "Hi from Click B");
+    expect(callB?.sessionJwt).toBeTruthy();
+    const verifiedB = await verifyPoppySession(callB!.sessionJwt!, "https://trailco.example", async (u) => {
+      if (String(u).endsWith("/.well-known/jwks.json")) return Response.json(jwks);
+      return new Response("not found", { status: 404 });
+    });
+    expect(verifiedB.sub).not.toBe(verifiedA.sub);
+
+    // 5. Remove Poppy service cleanly.
+    const removed = (await callTool(LOCAL, clickA.click_key, "remove_poppy_service", { handle: "trailco" })) as { removed: boolean };
+    expect(removed.removed).toBe(true);
+    const afterRemove = (await callTool(LOCAL, ada, "list_poppy_services")) as { services: unknown[] };
+    expect(afterRemove.services).toHaveLength(0);
+  });
 });

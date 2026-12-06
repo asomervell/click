@@ -1,7 +1,7 @@
 import { handleA2a } from "./a2a";
 import { handleAuthorize } from "./authorize";
 import { loadIdentity, withCred } from "./clicks";
-import { handlePoppy } from "./poppy";
+import { handleJwks, handlePoppy } from "./poppy";
 import { handleSite } from "./site";
 import { handleHttpApi } from "./http-api";
 import { handleKeys } from "./keys";
@@ -50,6 +50,8 @@ export async function defaultFetch(request: Request, env: Env, ctx: ExecutionCon
   if (url.pathname === "/keys") return handleKeys(request, env);
   if (url.pathname === "/doorbell") return handleDoorbell(request, env);
   if (url.pathname === "/health") return Response.json({ ok: true });
+  const jwks = await handleJwks(request, env);
+  if (jwks) return jwks;
   const poppy = await handlePoppy(request, env, ctx);
   if (poppy) return poppy;
   const a2a = await handleA2a(request, env, ctx);
