@@ -127,7 +127,12 @@ describe("Sealed tier", () => {
     const graceBox = await mailboxOf(group, grace.handle);
     const graceEntry = dir.find((row) => row.mailbox === graceBox)!;
     const adaBox = await mailboxOf(group, ada.handle);
-    const forged = await sealEnvelope({ clickId: created.click_id, recipient: graceEntry, sender: { sk: fromB64u(adaState.sk), mailbox: adaBox }, payload: { v: 1, id: crypto.randomUUID(), from: "someone-else", to: grace.handle, text: "forged", sent_at: Date.now() } });
+    const forged = await sealEnvelope({
+      clickId: created.click_id,
+      recipient: graceEntry,
+      sender: { ...(adaState.sk ? { sk: fromB64u(adaState.sk) } : {}), ...(adaState.sigSk ? { sigSk: fromB64u(adaState.sigSk) } : {}), mailbox: adaBox },
+      payload: { v: 1, id: crypto.randomUUID(), from: "someone-else", to: grace.handle, text: "forged", sent_at: Date.now() },
+    });
     expect((await deliver(created.click_id, graceBox, b64u(new Uint8Array(32)), forged)).status).toBe(400);
     expect((await deliver(created.click_id, graceBox, graceEntry.delivery_token, "AAAA")).status).toBe(400);
     expect((await deliver(created.click_id, graceBox, graceEntry.delivery_token, forged)).status).toBe(201);

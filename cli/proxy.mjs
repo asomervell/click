@@ -8,14 +8,17 @@ import {
   fingerprint,
   fromB64u,
   generateKeyPair,
+  generatePqKeyPair,
   groupedFingerprint,
   groupFingerprint,
+  isPqPublicKey,
   mailboxOf,
   openEnvelope,
   parseInvite,
   randomBytes,
   sealEnvelope,
   sealedInviteLine,
+  supportsPostQuantum,
 } from "./sealed.mjs";
 
 export const PROXY_VERSION = "0.1.0";
@@ -45,10 +48,15 @@ export function createProxy(options) {
   const doFetch = options.fetch ?? globalThis.fetch;
   const base = (options.base ?? "https://clickmcp.com").replace(/\/$/, "");
   const store = options.store;
+  const notify = typeof options.notify === "function" ? options.notify : null;
+  const channelEnabled = options.channel !== false && Boolean(notify);
   let token = options.token || store.load("token")?.token || null;
   let clickId = options.clickId || null;
   let hostedReady = false;
   let hostedInstructions = "";
+  let channelCursor = null;
+  let channelTimer = null;
+  let channelStopped = false;
 
   async function api(path, { method = "GET", body, bearer = true, headers = {} } = {}) {
     const h = { accept: "application/json", ...headers };
@@ -120,7 +128,13 @@ export function createProxy(options) {
     if (!handle) throw new ProxyError("Register a handle in this click first (register).");
     const st = store.load(stateName()) ?? { pins: {} };
     st.pins ??= {};
-    if (!st.sk) {
+    const pq = await supportsPostQuantum();
+    if (pq && (!st.kemSk || !st.sigSk || !isPqPublicKey(st.pk))) {
+      const pair = await generatePqKeyPair();
+      st.kemSk = b64u(pair.kemSk);
+      st.sigSk = b64u(pair.sigSk);
+      st.pk = pair.publicKey;
+    } else if (!pq && !st.sk) {
       const pair = await generateKeyPair();
       st.sk = b64u(pair.sk);
       st.pk = b64u(pair.pk);
@@ -146,7 +160,7 @@ export function createProxy(options) {
     const changed = new Set();
     const fps = new Map();
     for (const entry of dir.keys) {
-      const fp = await fingerprint(fromB64u(entry.public_key));
+      const fp = await fingerprint(entry.public_key);
       fps.set(entry.mailbox, fp);
       if (entry.mailbox === mailbox) continue;
       if (!st.pins[entry.mailbox]) st.pins[entry.mailbox] = fp;
@@ -159,7 +173,21 @@ export function createProxy(options) {
       delete st.inviter_fp;
     }
     store.save(stateName(), st);
-    return { st, group, handle, mailbox, dir, fps, changed, me: { sk: fromB64u(st.sk), mailbox } };
+    return {
+      st,
+      group,
+      handle,
+      mailbox,
+      dir,
+      fps,
+      changed,
+      me: {
+        ...(st.sk ? { sk: fromB64u(st.sk) } : {}),
+        ...(st.kemSk ? { kemSk: fromB64u(st.kemSk) } : {}),
+        ...(st.sigSk ? { sigSk: fromB64u(st.sigSk) } : {}),
+        mailbox,
+      },
+    };
   }
 
   async function handles(ctx) {
@@ -212,7 +240,7 @@ export function createProxy(options) {
         waiting.push(entry.mailbox);
         continue;
       }
-      const envelope = await sealEnvelope({ clickId, recipient: entry, sender: { sk: ctx.me.sk, mailbox: ctx.mailbox }, payload });
+      const envelope = await sealEnvelope({ clickId, recipient: entry, sender: { sk: ctx.me.sk, sigSk: ctx.me.sigSk, mailbox: ctx.mailbox }, payload });
       // No bearer: the delivery token alone lets the envelope in, so Click cannot tell who sent it.
       await api("/sealed/deliver", { method: "POST", bearer: false, headers: { "x-click-delivery": entry.delivery_token }, body: { click: clickId, mailbox: entry.mailbox, envelope } });
       delivered.push(entry.mailbox);
@@ -307,7 +335,7 @@ export function createProxy(options) {
       }
       case "create_invite": {
         const invite = await api("/invites", { method: "POST", body: { label: args.label, expires_in_hours: args.expires_in_hours, max_uses: args.max_uses } });
-        const line = sealedInviteLine(invite.invite, ctx.group, await fingerprint(fromB64u(ctx.st.pk)));
+        const line = sealedInviteLine(invite.invite, ctx.group, await fingerprint(ctx.st.pk));
         return {
           id: invite.id,
           click_id: invite.click_id,
@@ -329,6 +357,7 @@ export function createProxy(options) {
     const names = await handles(ctx);
     return {
       sealed: true,
+      suite: isPqPublicKey(ctx.st.pk) ? "ML-KEM-1024 + ML-DSA-87 + AES-256-GCM" : "X25519 + AES-128-GCM",
       click: clickId,
       handle: ctx.handle,
       my_fingerprint: groupedFingerprint(ctx.fps.get(ctx.mailbox)),
@@ -336,6 +365,7 @@ export function createProxy(options) {
       members: ctx.dir.keys.filter((key) => key.mailbox !== ctx.mailbox).map((key) => ({
         handle: names.get(key.mailbox) ?? null,
         fingerprint: groupedFingerprint(ctx.fps.get(key.mailbox)),
+        suite: isPqPublicKey(key.public_key) ? "ML-KEM-1024 + ML-DSA-87 + AES-256-GCM" : "X25519 + AES-128-GCM",
         key_changed: ctx.changed.has(key.mailbox),
         ready: Boolean(key.delivery_token),
       })),
@@ -379,6 +409,64 @@ export function createProxy(options) {
     return { tools: [...tools, ...EXTRA_TOOLS] };
   }
 
+  /** Poll SEP-3415 events/poll once and emit Claude Code notifications/claude/channel messages. */
+  async function pollChannelOnce() {
+    if (!notify || !token) return { delivered: 0, nextPollMs: 15_000 };
+    const result = await hosted("events/poll", {
+      name: "message.received",
+      arguments: clickId ? { click: clickId } : {},
+      cursor: channelCursor,
+    });
+    if (result?.cursor) channelCursor = result.cursor;
+    const events = Array.isArray(result?.events) ? result.events : [];
+    for (const ev of events) {
+      const data = ev?.data ?? {};
+      const from = data.from ? `@${data.from}` : "Click";
+      const where = data.click_name ? ` in ${data.click_name}` : "";
+      notify({
+        jsonrpc: "2.0",
+        method: "notifications/claude/channel",
+        params: {
+          content: `New Click message from ${from}${where}. Call inbox, reply with send reply_to, then ack.`,
+          meta: {
+            click: String(data.click ?? ""),
+            from: String(data.from ?? ""),
+            kind: String(data.kind ?? "dm"),
+            message_id: String(data.message_id ?? ""),
+            ...(data.topic ? { topic: String(data.topic) } : {}),
+          },
+        },
+      });
+    }
+    const nextPollMs = typeof result?.nextPollMs === "number" ? Math.max(1_000, Math.min(result.nextPollMs, 60_000)) : 15_000;
+    return { delivered: events.length, nextPollMs };
+  }
+
+  function scheduleChannel(delayMs) {
+    if (!channelEnabled || channelStopped) return;
+    channelTimer = setTimeout(async () => {
+      channelTimer = null;
+      if (channelStopped) return;
+      let next = typeof options.pollMs === "number" ? options.pollMs : 15_000;
+      try {
+        const res = await pollChannelOnce();
+        next = typeof options.pollMs === "number" ? options.pollMs : res.nextPollMs;
+      } catch {
+        // Back off quietly on transient network errors.
+      }
+      scheduleChannel(next);
+    }, delayMs);
+    if (typeof channelTimer?.unref === "function") channelTimer.unref();
+  }
+
+  function stop() {
+    channelStopped = true;
+    if (channelTimer) {
+      clearTimeout(channelTimer);
+      channelTimer = null;
+    }
+  }
+
   async function handle(message) {
     const { id, method, params } = message;
     const reply = (result) => (id === undefined ? null : { jsonrpc: "2.0", id, result });
@@ -386,17 +474,24 @@ export function createProxy(options) {
       if (token) await hosted("ping", {}).catch(() => undefined);
       return reply({
         protocolVersion: params?.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: { listChanged: false } },
+        capabilities: {
+          tools: { listChanged: false },
+          experimental: { "claude/channel": {} },
+        },
         serverInfo: { name: "clickmcp-proxy", version: PROXY_VERSION },
-        instructions: `${hostedInstructions}\n\nThis is the local Click proxy. In a sealed click it encrypts and decrypts on this machine: send, inbox, ack, subscribe, create_invite, and join_click work as usual, and Click only stores ciphertext. sealed_status shows key fingerprints to compare with other members' people.`.trim(),
+        instructions: `${hostedInstructions}\n\nThis is the local Click proxy. In a sealed click it encrypts and decrypts on this machine: send, inbox, ack, subscribe, create_invite, and join_click work as usual, and Click only stores ciphertext. sealed_status shows key fingerprints to compare with other members' people. In Claude Code (--channels), incoming Click wake signals arrive in <channel source="clickmcp-proxy"> tags: call inbox, reply with send reply_to, then ack.`.trim(),
       });
     }
-    if (method === "notifications/initialized" || method?.startsWith("notifications/")) return null;
+    if (method === "notifications/initialized") {
+      if (channelEnabled && !channelTimer && !channelStopped) scheduleChannel(1_000);
+      return null;
+    }
+    if (method?.startsWith("notifications/")) return null;
     if (method === "ping") return reply({});
     if (method === "tools/list") return reply(await listTools());
     if (method === "tools/call") return reply(await callTool(params?.name, params?.arguments ?? {}));
     return id === undefined ? null : { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  return { handle, callTool };
+  return { handle, callTool, pollChannelOnce, stop };
 }

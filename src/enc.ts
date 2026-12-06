@@ -1,20 +1,39 @@
 /**
- * Private clicks: the crypto. X25519 credential keys, ECDH-ES key slots, and AES-256-GCM
- * for message bodies and key chains. Everything here runs in the Worker; the click's
- * Durable Object stores only ciphertext, wrapped keys, and public keys.
+ * Private clicks: the crypto.
+ * Primary suite (CNSA 2.0 / post-quantum, no elliptic curves): ML-KEM-1024 key slots +
+ * HKDF-SHA256 + AES-256-GCM for message bodies and key chains.
+ * Legacy X25519 slots (`x1.`) remain decryptable so existing clicks upgrade transparently
+ * to ML-KEM-1024 (`pq1.`) on the next member request. Everything runs in the Worker; the
+ * click's Durable Object stores only ciphertext, wrapped keys, and public keys.
  */
 import { base64url, sha256Hex } from "./crypto";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-// PKCS#8 header for a raw 32-byte X25519 private key (RFC 8410).
+// PKCS#8 header for a raw 32-byte X25519 private key (RFC 8410) — legacy migration only.
 const PKCS8_X25519 = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
+
+const MLKEM_ALG = "ML-KEM-1024";
+const MLKEM_PUB_PREFIX = "mk1.";
+const MLKEM_SLOT_INFO = "click/slot/mk1";
+
+type ModernSubtle = SubtleCrypto & {
+  importKey(format: "raw-seed" | "raw-public", keyData: BufferSource, algorithm: string, extractable: boolean, keyUsages: string[]): Promise<CryptoKey>;
+  exportKey(format: "raw-public" | "raw-seed", key: CryptoKey): Promise<ArrayBuffer>;
+  getPublicKey(privateKey: CryptoKey, usages: string[]): Promise<CryptoKey>;
+  encapsulateBits(algorithm: string, key: CryptoKey): Promise<{ sharedKey: ArrayBuffer; ciphertext: ArrayBuffer }>;
+  decapsulateBits(algorithm: string, key: CryptoKey, ciphertext: BufferSource): Promise<ArrayBuffer>;
+};
+
+const modernSubtle = () => crypto.subtle as unknown as ModernSubtle;
 
 export type CredKind = "cred" | "admin";
 
-/** One credential's key pair. The private half lives only in memory for one request. */
-export type CredKey = { id: string; pub: string; priv: CryptoKey; kind: CredKind };
+export type LegacyCredKey = { id: string; pub: string; priv: CryptoKey; kind: CredKind };
+
+/** One credential's key pair (ML-KEM-1024 primary, optional X25519 legacy for migration). Never stored. */
+export type CredKey = { id: string; pub: string; priv: CryptoKey; kind: CredKind; suite: "ml-kem-1024" | "x25519"; legacy?: LegacyCredKey };
 
 export function fromB64(value: string): Uint8Array {
   const padded = value.replaceAll("-", "+").replaceAll("_", "/");
@@ -42,10 +61,14 @@ export function newSeed(): string {
   return base64url(randomBytes(32));
 }
 
-async function hkdf(ikm: Uint8Array, info: string, salt: Uint8Array = new Uint8Array(32)): Promise<Uint8Array> {
+async function hkdf(ikm: Uint8Array, info: string, salt: Uint8Array = new Uint8Array(32), bits = 256): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: enc.encode(info) }, key, 256);
-  return new Uint8Array(bits);
+  const out = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: enc.encode(info) }, key, bits);
+  return new Uint8Array(out);
+}
+
+async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
 /** The seed for a bearer secret (member token, account token, admin key). Never stored. */
@@ -53,13 +76,28 @@ export async function seedFromSecret(secret: string): Promise<string> {
   return base64url(await hkdf(enc.encode(secret), "click/cred/v1"));
 }
 
-export async function credFromSeed(seed: string, kind: CredKind = "cred"): Promise<CredKey> {
-  const raw = fromB64(seed);
-  if (raw.length !== 32) throw new Error("bad seed");
+async function legacyX25519FromRaw(raw: Uint8Array, kind: CredKind): Promise<LegacyCredKey> {
   const priv = await crypto.subtle.importKey("pkcs8", concat(PKCS8_X25519, raw), { name: "X25519" }, true, ["deriveBits"]);
   const jwk = await crypto.subtle.exportKey("jwk", priv) as JsonWebKey;
   const pub = String(jwk.x);
   return { id: (await sha256Hex(`click/key/${pub}`)).slice(0, 32), pub, priv, kind };
+}
+
+/** Derive a deterministic ML-KEM-1024 credential keypair (plus legacy X25519 handle for migration) from a 32-byte seed. */
+export async function credFromSeed(seed: string, kind: CredKind = "cred"): Promise<CredKey> {
+  const raw = fromB64(seed);
+  if (raw.length !== 32) throw new Error("bad seed");
+  const legacy = await legacyX25519FromRaw(raw, kind);
+  const s = modernSubtle();
+  if (typeof s.encapsulateBits === "function" && typeof s.getPublicKey === "function") {
+    const pqSeed = await hkdf(raw, "click/cred/mlkem1024/v1", new Uint8Array(32), 512);
+    const priv = await s.importKey("raw-seed", pqSeed, MLKEM_ALG, true, ["decapsulateBits"]);
+    const pubKey = await s.getPublicKey(priv, ["encapsulateBits"]);
+    const pubRaw = new Uint8Array((await s.exportKey("raw-public", pubKey)) as ArrayBuffer);
+    const pub = `${MLKEM_PUB_PREFIX}${base64url(pubRaw)}`;
+    return { id: (await sha256Hex(`click/key/${pub}`)).slice(0, 32), pub, priv, kind, suite: "ml-kem-1024", legacy };
+  }
+  return { ...legacy, suite: "x25519" };
 }
 
 export async function credFromSecret(secret: string, kind: CredKind = "cred"): Promise<CredKey> {
@@ -89,8 +127,18 @@ function x25519(publicKey: CryptoKey): SubtleCryptoDeriveKeyAlgorithm {
   return { name: "X25519", public: publicKey } as unknown as SubtleCryptoDeriveKeyAlgorithm;
 }
 
-/** Wrap a click data key to one credential's public key: ephemeral X25519, HKDF, AES-GCM. */
+/** Wrap a click data key to one credential's public key: ML-KEM-1024 (`pq1.`), or legacy X25519 (`x1.`). */
 export async function wrapToPub(dek: Uint8Array, pub: string): Promise<string> {
+  if (pub.startsWith(MLKEM_PUB_PREFIX)) {
+    const s = modernSubtle();
+    const pubRaw = fromB64(pub.slice(MLKEM_PUB_PREFIX.length));
+    const recipient = await s.importKey("raw-public", pubRaw, MLKEM_ALG, false, ["encapsulateBits"]);
+    const { sharedKey, ciphertext } = await s.encapsulateBits(MLKEM_ALG, recipient);
+    const ctBytes = new Uint8Array(ciphertext);
+    const salt = await sha256(concat(ctBytes, pubRaw));
+    const kek = await hkdf(new Uint8Array(sharedKey), MLKEM_SLOT_INFO, salt);
+    return `pq1.${base64url(ctBytes)}.${await seal(kek, dek, MLKEM_SLOT_INFO)}`;
+  }
   const recipient = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "X25519", x: pub }, { name: "X25519" }, false, []);
   const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]) as CryptoKeyPair;
   const shared = new Uint8Array(await crypto.subtle.deriveBits(x25519(recipient), eph.privateKey, 256));
@@ -99,12 +147,26 @@ export async function wrapToPub(dek: Uint8Array, pub: string): Promise<string> {
   return `x1.${base64url(ephPub)}.${await seal(kek, dek, "click/slot/v1")}`;
 }
 
-export async function unwrapWithCred(wrapped: string, cred: CredKey): Promise<Uint8Array> {
+export async function unwrapWithCred(wrapped: string, cred: CredKey | LegacyCredKey): Promise<Uint8Array> {
+  if (wrapped.startsWith("pq1.")) {
+    const [version, kemCt, ...rest] = wrapped.split(".");
+    if (version !== "pq1" || !kemCt || rest.length !== 3) throw new Error("bad slot");
+    if (!cred.pub.startsWith(MLKEM_PUB_PREFIX)) throw new Error("wrong key type");
+    const s = modernSubtle();
+    const ctBytes = fromB64(kemCt);
+    const pubRaw = fromB64(cred.pub.slice(MLKEM_PUB_PREFIX.length));
+    const shared = new Uint8Array(await s.decapsulateBits(MLKEM_ALG, cred.priv, ctBytes));
+    const salt = await sha256(concat(ctBytes, pubRaw));
+    const kek = await hkdf(shared, MLKEM_SLOT_INFO, salt);
+    return open(kek, rest.join("."), MLKEM_SLOT_INFO);
+  }
   const [version, ephPub, ...rest] = wrapped.split(".");
   if (version !== "x1" || !ephPub || rest.length !== 3) throw new Error("bad slot");
+  const xKey = "legacy" in cred && cred.legacy ? cred.legacy : cred;
+  if (xKey.pub.startsWith(MLKEM_PUB_PREFIX)) throw new Error("wrong key type");
   const eph = await crypto.subtle.importKey("raw", fromB64(ephPub), { name: "X25519" }, false, []);
-  const shared = new Uint8Array(await crypto.subtle.deriveBits(x25519(eph), cred.priv, 256));
-  const kek = await hkdf(shared, "click/slot/v1", concat(fromB64(ephPub), fromB64(cred.pub)));
+  const shared = new Uint8Array(await crypto.subtle.deriveBits(x25519(eph), xKey.priv, 256));
+  const kek = await hkdf(shared, "click/slot/v1", concat(fromB64(ephPub), fromB64(xKey.pub)));
   return open(kek, rest.join("."), "click/slot/v1");
 }
 

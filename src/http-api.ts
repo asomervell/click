@@ -73,14 +73,14 @@ export async function handleHttpApi(request: Request, env: Env, ctx: ExecutionCo
       // Sealed sender: no bearer is used here. The recipient's delivery token is the only check,
       // so Click never learns which member dropped the envelope.
       const length = Number(request.headers.get("content-length") ?? "0");
-      if (length > 65_536) return problem(413, "Payload too large", "too_large");
+      if (length > 98_304) return problem(413, "Payload too large", "too_large");
       const text = await request.text();
-      if (text.length > 65_536) return problem(413, "Payload too large", "too_large");
+      if (text.length > 98_304) return problem(413, "Payload too large", "too_large");
       const body = JSON.parse(text || "{}") as Record<string, unknown>;
       const clickId = String(body.click ?? "").trim().toLowerCase();
       const deliveryToken = request.headers.get("x-click-delivery")?.trim() ?? "";
       if (!/^[0-9a-f-]{36}$/.test(clickId) || !(await getDirectory(env).clickExists(clickId))) throw new ClickError("Unknown mailbox or delivery token.");
-      const delivered = await getHub(env, clickId).sealedDeliver({ mailbox: String(body.mailbox ?? ""), token: deliveryToken, envelope: String(body.envelope ?? "") });
+      const delivered = await getHub(env, clickId).sealedDeliver({ mailbox: String(body.mailbox ?? ""), token: deliveryToken, envelope: String(body.envelope ?? ""), clickId });
       return json(delivered, 201);
     }
     if (request.method === "POST" && path === "/api/agents/signup") {

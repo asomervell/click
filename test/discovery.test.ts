@@ -51,6 +51,8 @@ describe("MCP 2.0 discovery (ChatGPT, dots)", () => {
     const result = discover.body.result as { supportedVersions: string[]; capabilities: Record<string, unknown>; instructions?: string };
     expect(result.supportedVersions).toContain(MODERN);
     expect(result.capabilities.events).toEqual({});
+    expect((result.capabilities.extensions as Record<string, unknown>)?.["io.modelcontextprotocol/events"]).toEqual({ listChanged: false });
+    expect((result.capabilities.extensions as Record<string, unknown>)?.["io.modelcontextprotocol/ui"]).toEqual({ mimeTypes: ["text/html;profile=mcp-app"] });
     expect(result.capabilities.tools).toBeDefined();
     expect(result.instructions).toContain("Click");
   });
@@ -65,7 +67,7 @@ describe("MCP 2.0 discovery (ChatGPT, dots)", () => {
     expect(result.resultType).toBe("complete");
     expect(result._meta["io.modelcontextprotocol/serverInfo"]!.name).toBe("click");
     expect(result.events.map((event) => event.name)).toEqual(["message.received"]);
-    expect(result.events[0]!.delivery).toEqual(["webhook"]);
+    expect(result.events[0]!.delivery).toEqual(["webhook", "poll"]);
     expect(result.events[0]!.inputSchema).toBeTypeOf("object");
     expect(result.events[0]!.payloadSchema).toBeTypeOf("object");
   });

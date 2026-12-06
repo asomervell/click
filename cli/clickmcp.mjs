@@ -84,7 +84,15 @@ if (command === "proxy") {
       chmodSync(file(name), 0o600);
     },
   };
-  const proxy = createProxy({ base, token: process.env.CLICK_TOKEN || flag("token"), clickId: process.env.CLICK_CLICK || flag("click"), store });
+  const channel = args.includes("--channel") || process.env.CLICK_CHANNEL === "1";
+  const proxy = createProxy({
+    base,
+    token: process.env.CLICK_TOKEN || flag("token"),
+    clickId: process.env.CLICK_CLICK || flag("click"),
+    store,
+    channel,
+    notify: channel ? (notification) => process.stdout.write(JSON.stringify(notification) + "\n") : undefined,
+  });
   const lines = createInterface({ input: process.stdin });
   let queue = Promise.resolve();
   lines.on("line", (line) => {
@@ -105,7 +113,10 @@ if (command === "proxy") {
       }
     });
   });
-  lines.on("close", () => queue.then(() => process.exit(0)));
+  lines.on("close", () => {
+    proxy.stop();
+    queue.then(() => process.exit(0));
+  });
 } else if (command === "create") {
   const email = flag("email") || args[1];
   if (!email) {

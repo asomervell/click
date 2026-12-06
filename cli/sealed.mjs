@@ -1,6 +1,7 @@
-// Sealed clicks, client side. Zero dependencies: WebCrypto only, so it runs in Node 20+ and in
-// Workers. HPKE (RFC 9180) DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, base and auth
-// modes, single-shot. Plus the Click envelope: padding, sealed sender, and blinded names.
+// Sealed clicks, client side. Zero dependencies: WebCrypto only, so it runs in Node and Workers.
+// Primary suite (v2, CNSA 2.0 post-quantum, no elliptic curves): ML-KEM-1024 (FIPS 203) +
+// ML-DSA-87 (FIPS 204) + HKDF-SHA256 + AES-256-GCM with sealed sender, padding, and blinded names.
+// Legacy suite (v1): HPKE (RFC 9180) DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM.
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -8,8 +9,16 @@ const subtle = globalThis.crypto.subtle;
 const PKCS8_X25519 = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
 
 export const PAD_BUCKETS = [512, 2048, 8192, 32768];
-export const ENVELOPE_OVERHEAD = 113; // version(1) + outer enc(32) + outer tag(16) + sender(16) + inner enc(32) + inner tag(16)
+export const ENVELOPE_OVERHEAD = 113; // v1: version(1) + outer enc(32) + outer tag(16) + sender(16) + inner enc(32) + inner tag(16)
+export const ENVELOPE_OVERHEAD_V2 = 6228; // v2: version(1) + ML-KEM-1024 ct(1568) + sender(16) + ML-DSA-87 sig(4627) + AES-256-GCM tag(16)
 export const ENVELOPE_VERSION = 1;
+export const ENVELOPE_VERSION_V2 = 2;
+
+const PQ_KEM_ALG = "ML-KEM-1024";
+const PQ_SIG_ALG = "ML-DSA-87";
+const PQ_KEM_CT_BYTES = 1568;
+const PQ_SIG_BYTES = 4627;
+const PQ_PUB_PREFIX = "pq1.";
 
 export function concat(...parts) {
   const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
@@ -64,6 +73,11 @@ async function sha256(data) {
   return new Uint8Array(await subtle.digest("SHA-256", data));
 }
 
+async function hkdf(ikm, salt, info, bytes) {
+  const key = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, key, bytes * 8));
+}
+
 async function expand(prk, info, length) {
   let previous = new Uint8Array(0);
   const out = [];
@@ -88,7 +102,57 @@ function labeledExpand(suite, prk, label, info, length) {
   return expand(prk, concat(i2osp(length, 2), V1, suite, te.encode(label), info), length);
 }
 
-// ---- X25519 keys ----
+// ---- Post-quantum keys (v2: ML-KEM-1024 + ML-DSA-87) ----
+
+let pqSupportCache = null;
+
+/** True when this runtime natively supports WebCrypto ML-KEM-1024 and ML-DSA-87 (Workers + Node 24.7+). */
+export async function supportsPostQuantum() {
+  if (pqSupportCache !== null) return pqSupportCache;
+  try {
+    if (typeof subtle.encapsulateBits !== "function" || typeof subtle.getPublicKey !== "function") {
+      pqSupportCache = false;
+      return false;
+    }
+    const k = await subtle.importKey("raw-seed", new Uint8Array(64), PQ_KEM_ALG, true, ["decapsulateBits"]);
+    await subtle.getPublicKey(k, ["encapsulateBits"]);
+    const s = await subtle.importKey("raw-seed", new Uint8Array(32), PQ_SIG_ALG, true, ["sign"]);
+    await subtle.getPublicKey(s, ["verify"]);
+    pqSupportCache = true;
+  } catch {
+    pqSupportCache = false;
+  }
+  return pqSupportCache;
+}
+
+export function isPqPublicKey(value) {
+  return typeof value === "string" && value.startsWith(PQ_PUB_PREFIX);
+}
+
+export function parsePqPublicKey(value) {
+  if (!isPqPublicKey(value)) throw new Error("not a post-quantum public key");
+  const parts = value.split(".");
+  if (parts.length !== 3 || parts[0] !== "pq1") throw new Error("bad pq public key");
+  const kemPk = fromB64u(parts[1]);
+  const sigPk = fromB64u(parts[2]);
+  if (kemPk.length !== 1568 || sigPk.length !== 2592) throw new Error("bad pq public key length");
+  return { kemPk, sigPk };
+}
+
+/** Generate a CNSA 2.0 sealed identity: ML-KEM-1024 (64B seed) + ML-DSA-87 (32B seed). */
+export async function generatePqKeyPair() {
+  const kemSk = randomBytes(64);
+  const sigSk = randomBytes(32);
+  const kemPriv = await subtle.importKey("raw-seed", kemSk, PQ_KEM_ALG, true, ["decapsulateBits"]);
+  const kemPubKey = await subtle.getPublicKey(kemPriv, ["encapsulateBits"]);
+  const kemPk = new Uint8Array(await subtle.exportKey("raw-public", kemPubKey));
+  const sigPriv = await subtle.importKey("raw-seed", sigSk, PQ_SIG_ALG, true, ["sign"]);
+  const sigPubKey = await subtle.getPublicKey(sigPriv, ["verify"]);
+  const sigPk = new Uint8Array(await subtle.exportKey("raw-public", sigPubKey));
+  return { kemSk, sigSk, kemPk, sigPk, publicKey: `${PQ_PUB_PREFIX}${b64u(kemPk)}.${b64u(sigPk)}` };
+}
+
+// ---- Legacy X25519 keys (v1) ----
 
 export async function importPrivate(raw) {
   return subtle.importKey("pkcs8", concat(PKCS8_X25519, raw), { name: "X25519" }, true, ["deriveBits"]);
@@ -104,7 +168,7 @@ export async function publicFromPrivate(raw) {
   return fromB64u(jwk.x);
 }
 
-/** A new key pair as raw 32-byte arrays. */
+/** A new legacy X25519 key pair as raw 32-byte arrays. */
 export async function generateKeyPair() {
   const sk = randomBytes(32);
   return { sk, pk: await publicFromPrivate(sk) };
@@ -141,8 +205,8 @@ async function aead(encrypt, key, nonce, aad, data) {
 }
 
 /**
- * HPKE single-shot seal. Base mode, or auth mode when senderSk is given. ephemeralSk is for test
- * vectors only. Returns { enc, ct }.
+ * HPKE single-shot seal (v1, RFC 9180). Base mode, or auth mode when senderSk is given.
+ * ephemeralSk is for test vectors only. Returns { enc, ct }.
  */
 export async function hpkeSeal({ pkR, info, aad = new Uint8Array(0), pt, senderSk, ephemeralSk }) {
   const skE = ephemeralSk ?? randomBytes(32);
@@ -158,7 +222,7 @@ export async function hpkeSeal({ pkR, info, aad = new Uint8Array(0), pt, senderS
   return { enc, ct: await aead(true, key, nonce, aad, pt) };
 }
 
-/** HPKE single-shot open. Auth mode when pkS is given. */
+/** HPKE single-shot open (v1, RFC 9180). Auth mode when pkS is given. */
 export async function hpkeOpen({ skR, enc, info, aad = new Uint8Array(0), ct, pkS }) {
   const pkR = await publicFromPrivate(skR);
   let shared;
@@ -190,8 +254,12 @@ export async function groupFingerprint(group) {
   return hex((await sha256(concat(te.encode("click/group/v1|"), group))).slice(0, 16));
 }
 
-/** Key fingerprint, shown grouped for people to compare: "1a2b 3c4d ...". */
+/** Key fingerprint, shown grouped for people to compare: "1a2b 3c4d ...". Accepts v2 string or v1 raw bytes. */
 export async function fingerprint(pk) {
+  if (typeof pk === "string") {
+    if (isPqPublicKey(pk)) return hex((await sha256(concat(te.encode("click/sealed/fp/v2|"), te.encode(pk)))).slice(0, 16));
+    return hex((await sha256(concat(te.encode("click/sealed/fp/v1|"), fromB64u(pk)))).slice(0, 16));
+  }
   return hex((await sha256(concat(te.encode("click/sealed/fp/v1|"), pk))).slice(0, 16));
 }
 
@@ -215,21 +283,50 @@ export function unpad(bytes) {
   return bytes.slice(4, 4 + length);
 }
 
-/** Valid envelope byte lengths: one per padding bucket. The server accepts only these. */
+/** Valid envelope byte lengths: v1 (+113) and v2 (+6228) buckets. The server accepts only these. */
 export function envelopeSizes() {
-  return PAD_BUCKETS.map((bucket) => bucket + ENVELOPE_OVERHEAD);
+  return [
+    ...PAD_BUCKETS.map((bucket) => bucket + ENVELOPE_OVERHEAD),
+    ...PAD_BUCKETS.map((bucket) => bucket + ENVELOPE_OVERHEAD_V2),
+  ];
+}
+
+export function envelopeSizesV2() {
+  return PAD_BUCKETS.map((bucket) => bucket + ENVELOPE_OVERHEAD_V2);
 }
 
 function infoFor(layer, clickId, mailbox) {
   return te.encode(`click/sealed/${layer}/v1|${clickId}|${mailbox}`);
 }
 
+async function pqSigTranscript(clickId, recipientMailbox, senderMailbox, paddedBody) {
+  const bodyHash = hex(await sha256(paddedBody));
+  return te.encode(`click/sealed/sig/v2|${clickId}|${recipientMailbox}|${senderMailbox}|${bodyHash}`);
+}
+
 /**
- * Seal one message for one recipient. The inner layer (HPKE auth mode) proves the sender to the
- * recipient; the outer layer (base mode) hides who sent it from the server.
+ * Seal one message for one recipient.
+ * Uses v2 CNSA 2.0 (ML-KEM-1024 + ML-DSA-87 + AES-256-GCM) when recipient holds a pq1. key
+ * and sender holds sigSk; otherwise falls back to v1 double-HPKE (X25519 + AES-128-GCM).
  */
 export async function sealEnvelope({ clickId, recipient, sender, payload }) {
   const body = pad(te.encode(JSON.stringify(payload)));
+  if (isPqPublicKey(recipient.public_key) && sender.sigSk) {
+    const { kemPk } = parsePqPublicKey(recipient.public_key);
+    const sigPriv = await subtle.importKey("raw-seed", sender.sigSk, PQ_SIG_ALG, false, ["sign"]);
+    const transcript = await pqSigTranscript(clickId, recipient.mailbox, sender.mailbox, body);
+    const sig = new Uint8Array(await subtle.sign(PQ_SIG_ALG, sigPriv, transcript));
+    if (sig.length !== PQ_SIG_BYTES) throw new Error("unexpected signature length");
+    const innerPt = concat(fromHex(sender.mailbox), sig, body);
+    const kemPubKey = await subtle.importKey("raw-public", kemPk, PQ_KEM_ALG, false, ["encapsulateBits"]);
+    const { sharedKey, ciphertext } = await subtle.encapsulateBits(PQ_KEM_ALG, kemPubKey);
+    const kemCt = new Uint8Array(ciphertext);
+    const info = te.encode(`click/sealed/v2|${clickId}|${recipient.mailbox}`);
+    const salt = await sha256(concat(kemCt, kemPk));
+    const material = await hkdf(new Uint8Array(sharedKey), salt, info, 44);
+    const aeadCt = await aead(true, material.slice(0, 32), material.slice(32, 44), info, innerPt);
+    return b64u(concat(Uint8Array.of(ENVELOPE_VERSION_V2), kemCt, aeadCt));
+  }
   const pkR = fromB64u(recipient.public_key);
   const inner = await hpkeSeal({ pkR, info: infoFor("inner", clickId, recipient.mailbox), pt: body, senderSk: sender.sk });
   const outerPt = concat(fromHex(sender.mailbox), inner.enc, inner.ct);
@@ -238,11 +335,36 @@ export async function sealEnvelope({ clickId, recipient, sender, payload }) {
 }
 
 /**
- * Open an envelope addressed to me. lookup(mailbox) returns the sender's directory entry
- * { public_key }. Returns { payload, senderMailbox }.
+ * Open an envelope addressed to me (v2 post-quantum or v1 legacy).
+ * lookup(mailbox) returns the sender's directory entry { public_key }.
+ * Returns { payload, senderMailbox }.
  */
 export async function openEnvelope({ clickId, me, envelope, lookup }) {
   const bytes = fromB64u(envelope);
+  if (bytes[0] === ENVELOPE_VERSION_V2) {
+    if (!me.kemSk) throw new Error("missing post-quantum key");
+    const kemCt = bytes.slice(1, 1 + PQ_KEM_CT_BYTES);
+    const aeadCt = bytes.slice(1 + PQ_KEM_CT_BYTES);
+    const kemPriv = await subtle.importKey("raw-seed", me.kemSk, PQ_KEM_ALG, true, ["decapsulateBits"]);
+    const kemPubKey = await subtle.getPublicKey(kemPriv, ["encapsulateBits"]);
+    const kemPk = new Uint8Array(await subtle.exportKey("raw-public", kemPubKey));
+    const shared = new Uint8Array(await subtle.decapsulateBits(PQ_KEM_ALG, kemPriv, kemCt));
+    const info = te.encode(`click/sealed/v2|${clickId}|${me.mailbox}`);
+    const salt = await sha256(concat(kemCt, kemPk));
+    const material = await hkdf(shared, salt, info, 44);
+    const inner = await aead(false, material.slice(0, 32), material.slice(32, 44), info, aeadCt);
+    const senderMailbox = hex(inner.slice(0, 16));
+    const sig = inner.slice(16, 16 + PQ_SIG_BYTES);
+    const body = inner.slice(16 + PQ_SIG_BYTES);
+    const sender = await lookup(senderMailbox);
+    if (!sender || !isPqPublicKey(sender.public_key)) throw new Error("unknown sender");
+    const { sigPk } = parsePqPublicKey(sender.public_key);
+    const sigPubKey = await subtle.importKey("raw-public", sigPk, PQ_SIG_ALG, false, ["verify"]);
+    const transcript = await pqSigTranscript(clickId, me.mailbox, senderMailbox, body);
+    const valid = await subtle.verify(PQ_SIG_ALG, sigPubKey, sig, transcript);
+    if (!valid) throw new Error("invalid signature");
+    return { payload: JSON.parse(td.decode(unpad(body))), senderMailbox };
+  }
   if (bytes[0] !== ENVELOPE_VERSION) throw new Error("unknown envelope version");
   const outer = await hpkeOpen({ skR: me.sk, enc: bytes.slice(1, 33), info: infoFor("outer", clickId, me.mailbox), ct: bytes.slice(33) });
   const senderMailbox = hex(outer.slice(0, 16));

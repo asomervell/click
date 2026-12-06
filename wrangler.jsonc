@@ -3,7 +3,7 @@
   "name": "click",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-11",
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public", "webcrypto_modern_algorithms"],
   "workers_dev": false,
   "dev": {
     "ip": "127.0.0.1",
